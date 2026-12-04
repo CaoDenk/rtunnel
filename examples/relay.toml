@@ -1,0 +1,31 @@
+# rtunnel relay — runs on the public host.
+#
+# control_listen / data_listen must be reachable by the tunnel client.
+control_listen = "0.0.0.0:7000"
+data_listen    = "0.0.0.0:7001"
+
+cert = "certs/relay.crt"
+key  = "certs/relay.key"
+ca   = "certs/ca.crt"
+
+# How long an inbound user waits for the client's data connection.
+data_timeout_ms = 5000
+
+# Which source IPs may run a tunnel client (mTLS is still required).
+# Omit to allow any. Example: allow = ["203.0.113.10/32"]
+# allow = []
+# Always rejected, checked before allow.
+# deny = []
+
+[[route]]
+name   = "api"
+listen = "0.0.0.0:18080"
+# Which source IPs may reach this service.
+# Omit to allow any. Example: allow = ["203.0.113.0/24", "198.51.100.0/24"]
+# allow = []
+# Always rejected, checked before allow.
+# deny = []
+
+# [[route]]
+# name   = "ssh"
+# listen = "0.0.0.0:2222"
