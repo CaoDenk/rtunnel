@@ -25,7 +25,7 @@ struct Running {
 
 #[no_mangle]
 pub extern "C" fn frpc_abi_version() -> u32 {
-    1
+    2
 }
 
 #[no_mangle]
@@ -169,7 +169,6 @@ pub unsafe extern "C" fn frpc_status_json(handle: *const FrpcHandle) -> *mut c_c
             "role": "frpc",
             "running": running,
             "relay": handle.cfg.relay,
-            "data_relay": handle.cfg.data_relay,
             "services": services,
         });
         CString::new(doc.to_string())

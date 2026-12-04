@@ -1,24 +1,39 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use rustls::pki_types::ServerName;
-use tokio::io::copy_bidirectional;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{interval, sleep, timeout};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
 use crate::config::ClientConfig;
-use crate::proto::{self, ClientMsg, RelayMsg};
+use crate::proto::{self, ClientMsg, Packet, RelayMsg};
 use crate::tls;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Outbound control/data packets waiting for the TLS writer.
+const CONTROL_QUEUE: usize = 64;
+/// Per-stream inbound frames. A stream that cannot keep up is reset instead of
+/// stalling every other stream on the connection.
+const STREAM_QUEUE: usize = 32;
+/// Read size for local service sockets.
+const DATA_CHUNK: usize = 16 * 1024;
+
 pub struct ClientHandle {
     tasks: Vec<JoinHandle<()>>,
+}
+
+struct StreamEntry {
+    tx: mpsc::Sender<StreamEvent>,
+    /// Filled in right after the stream task is spawned.
+    task: Option<JoinHandle<()>>,
 }
 
 impl ClientHandle {
@@ -57,13 +72,18 @@ async fn run_once(cfg: &ClientConfig, connector: &TlsConnector) -> Result<()> {
         .context("control TLS timeout")??;
 
     let (mut rd, mut wr) = tokio::io::split(tls);
-    let (tx, mut rx) = mpsc::channel::<ClientMsg>(256);
-    let writer = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if proto::write_json(&mut wr, &msg).await.is_err() {
+    let (tx, mut rx) = mpsc::channel::<Packet>(CONTROL_QUEUE);
+
+    // Long-lived helpers. A JoinSet only holds two tasks, so completed-task
+    // accumulation is not a concern; dropping it aborts both on cancellation.
+    let mut aux = JoinSet::new();
+    aux.spawn(async move {
+        while let Some(packet) = rx.recv().await {
+            if proto::write_packet(&mut wr, &packet).await.is_err() {
                 break;
             }
         }
+        let _ = wr.shutdown().await;
     });
 
     let services: HashMap<String, String> = cfg
@@ -72,122 +92,320 @@ async fn run_once(cfg: &ClientConfig, connector: &TlsConnector) -> Result<()> {
         .map(|s| (s.name.clone(), s.local.clone()))
         .collect();
 
+    let streams: Arc<Mutex<HashMap<u64, StreamEntry>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    let result = run_session(cfg, &mut rd, &tx, &mut aux, &streams, &services).await;
+
+    aux.abort_all();
+
+    let pending: Vec<_> = {
+        let mut guard = streams.lock().unwrap();
+        guard.drain().map(|(_, entry)| entry).collect()
+    };
+    for entry in pending {
+        if let Some(task) = entry.task {
+            task.abort();
+        }
+    }
+
+    result
+}
+
+async fn run_session<R>(
+    cfg: &ClientConfig,
+    rd: &mut R,
+    tx: &mpsc::Sender<Packet>,
+    aux: &mut JoinSet<()>,
+    streams: &Arc<Mutex<HashMap<u64, StreamEntry>>>,
+    services: &HashMap<String, String>,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+{
     for svc in &cfg.service {
-        tx.send(ClientMsg::Register {
+        let register = proto::control_packet(&ClientMsg::Register {
             name: svc.name.clone(),
-        })
-        .await?;
+        })?;
+        tx.send(register).await?;
     }
 
     let mut acked = 0usize;
     while acked < cfg.service.len() {
-        let msg: RelayMsg = proto::read_json(&mut rd).await?;
-        match msg {
-            RelayMsg::RegisterAck { name, ok, error } => {
-                if !ok {
-                    anyhow::bail!(
-                        "relay rejected route '{name}': {}",
-                        error.unwrap_or_default()
-                    );
+        let packet = proto::read_packet(&mut *rd).await?;
+        match packet.kind {
+            proto::KIND_CONTROL => {
+                let msg: RelayMsg = serde_json::from_slice(&packet.body)?;
+                match msg {
+                    RelayMsg::RegisterAck { name, ok, error } => {
+                        if !ok {
+                            anyhow::bail!(
+                                "relay rejected route '{name}': {}",
+                                error.unwrap_or_default()
+                            );
+                        }
+                        info!("registered route '{name}'");
+                        acked += 1;
+                    }
+                    // A user may connect while we are still registering; serve it now.
+                    RelayMsg::Open { name, stream_id } => {
+                        handle_open(streams.clone(), tx.clone(), services, name, stream_id).await;
+                    }
+                    RelayMsg::Error { message } => warn!("relay: {message}"),
+                    RelayMsg::Pong { .. } => {}
                 }
-                info!("registered route '{name}'");
-                acked += 1;
             }
-            // A user may connect while we are still registering; serve it now.
-            RelayMsg::Open { name, conn_id } => {
-                spawn_data(connector.clone(), cfg, &services, name, conn_id);
+            proto::KIND_DATA => {
+                if !dispatch_stream(streams, tx, &packet.body).await {
+                    anyhow::bail!("bad data frame from relay");
+                }
             }
-            RelayMsg::Error { message } => warn!("relay: {message}"),
-            RelayMsg::Pong { .. } => {}
+            other => anyhow::bail!("unknown packet kind {other}"),
         }
     }
     info!("control established to {}", cfg.relay);
 
     let hb_tx = tx.clone();
     let heartbeat_ms = cfg.heartbeat_ms.max(1_000);
-    let heartbeat = tokio::spawn(async move {
+    aux.spawn(async move {
         let mut tick = interval(Duration::from_millis(heartbeat_ms));
         tick.tick().await; // consume the immediate first tick
         loop {
             tick.tick().await;
             let ts = now_ms();
-            if hb_tx.send(ClientMsg::Ping { ts }).await.is_err() {
+            let Ok(ping) = proto::control_packet(&ClientMsg::Ping { ts }) else {
+                break;
+            };
+            if hb_tx.send(ping).await.is_err() {
                 break;
             }
         }
     });
 
-    let result = async {
-        loop {
-            let msg: RelayMsg = proto::read_json(&mut rd).await?;
-            match msg {
-                RelayMsg::Open { name, conn_id } => {
-                    spawn_data(connector.clone(), cfg, &services, name, conn_id);
-                }
-                RelayMsg::Error { message } => warn!("relay: {message}"),
-                RelayMsg::Pong { .. } => {}
-                RelayMsg::RegisterAck { name, ok, error } => {
-                    if !ok {
-                        warn!(
-                            "late register failure for '{name}': {}",
-                            error.unwrap_or_default()
-                        );
+    loop {
+        let packet = proto::read_packet(&mut *rd).await?;
+        match packet.kind {
+            proto::KIND_CONTROL => {
+                let msg: RelayMsg = serde_json::from_slice(&packet.body)?;
+                match msg {
+                    RelayMsg::Open { name, stream_id } => {
+                        handle_open(streams.clone(), tx.clone(), services, name, stream_id).await;
+                    }
+                    RelayMsg::Error { message } => warn!("relay: {message}"),
+                    RelayMsg::Pong { .. } => {}
+                    RelayMsg::RegisterAck { name, ok, error } => {
+                        if !ok {
+                            warn!(
+                                "late register failure for '{name}': {}",
+                                error.unwrap_or_default()
+                            );
+                        }
                     }
                 }
             }
+            proto::KIND_DATA => {
+                if !dispatch_stream(streams, tx, &packet.body).await {
+                    anyhow::bail!("bad data frame from relay");
+                }
+            }
+            other => anyhow::bail!("unknown packet kind {other}"),
         }
     }
-    .await;
-
-    heartbeat.abort();
-    writer.abort();
-    result
 }
 
-fn spawn_data(
-    connector: TlsConnector,
-    cfg: &ClientConfig,
+async fn handle_open(
+    streams: Arc<Mutex<HashMap<u64, StreamEntry>>>,
+    control_tx: mpsc::Sender<Packet>,
     services: &HashMap<String, String>,
     name: String,
-    conn_id: u64,
+    stream_id: u64,
 ) {
     let Some(local) = services.get(&name).cloned() else {
         warn!("relay asked for unknown service '{name}'");
+        let _ = control_tx
+            .send(proto::data_packet(stream_id, proto::FLAG_RST, &[]))
+            .await;
         return;
     };
-    let data_relay = cfg.data_relay.clone();
-    let server_name = cfg.server_name.clone();
 
-    tokio::spawn(async move {
-        let result = async {
-            let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(&data_relay))
-                .await
-                .context("data connect timeout")??;
-            tcp.set_nodelay(true).ok();
+    let (event_tx, event_rx) = mpsc::channel::<StreamEvent>(STREAM_QUEUE);
+    streams.lock().unwrap().insert(
+        stream_id,
+        StreamEntry {
+            tx: event_tx,
+            task: None,
+        },
+    );
 
-            let sni = ServerName::try_from(server_name)?;
-            let mut tls = timeout(CONNECT_TIMEOUT, connector.connect(sni, tcp))
-                .await
-                .context("data TLS timeout")??;
+    // A reset or control loss may have removed the stream already.
+    if !streams.lock().unwrap().contains_key(&stream_id) {
+        return;
+    }
 
-            proto::write_json(&mut tls, &ClientMsg::Hello { conn_id }).await?;
-
-            let mut local = timeout(CONNECT_TIMEOUT, TcpStream::connect(&local))
-                .await
-                .context("local connect timeout")??;
-            local.set_nodelay(true).ok();
-
-            copy_bidirectional(&mut tls, &mut local).await?;
-            anyhow::Ok(())
-        }
-        .await;
-
+    let streams_for_task = streams.clone();
+    let task = tokio::spawn(async move {
+        let result = run_stream(control_tx, local, stream_id, event_rx).await;
+        streams_for_task.lock().unwrap().remove(&stream_id);
         if let Err(e) = result {
-            warn!("data '{name}' #{conn_id}: {e:#}");
+            warn!("stream '{name}' #{stream_id}: {e:#}");
         } else {
-            debug!("data '{name}' #{conn_id} closed");
+            debug!("stream '{name}' #{stream_id} closed");
         }
     });
+
+    // The stream can finish before we store the handle. In that case the entry
+    // is already gone and there is nothing to abort.
+    {
+        let mut guard = streams.lock().unwrap();
+        if let Some(entry) = guard.get_mut(&stream_id) {
+            entry.task = Some(task);
+        } else {
+            task.abort();
+        }
+    }
+}
+
+async fn run_stream(
+    control_tx: mpsc::Sender<Packet>,
+    local: String,
+    stream_id: u64,
+    mut rx: mpsc::Receiver<StreamEvent>,
+) -> Result<()> {
+    let mut local = match timeout(CONNECT_TIMEOUT, TcpStream::connect(&local)).await {
+        Ok(Ok(sock)) => sock,
+        Ok(Err(e)) => {
+            let _ = control_tx
+                .send(proto::data_packet(stream_id, proto::FLAG_RST, &[]))
+                .await;
+            return Err(e).context("local connect");
+        }
+        Err(_) => {
+            let _ = control_tx
+                .send(proto::data_packet(stream_id, proto::FLAG_RST, &[]))
+                .await;
+            anyhow::bail!("local connect timeout");
+        }
+    };
+    local.set_nodelay(true).ok();
+
+    let mut buf = vec![0u8; DATA_CHUNK];
+    let mut local_eof = false;
+    let mut peer_fin = false;
+
+    loop {
+        tokio::select! {
+            res = local.read(&mut buf), if !local_eof => {
+                match res {
+                    Ok(0) => {
+                        local_eof = true;
+                        if control_tx
+                            .send(proto::data_packet(stream_id, proto::FLAG_FIN, &[]))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(n) => {
+                        if control_tx
+                            .send(proto::data_packet(stream_id, proto::FLAG_DATA, &buf[..n]))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = control_tx
+                            .send(proto::data_packet(stream_id, proto::FLAG_RST, &[]))
+                            .await;
+                        return Err(e).context("local read");
+                    }
+                }
+            }
+            event = rx.recv() => {
+                match event {
+                    Some(StreamEvent::Data(data)) => {
+                        if local.write_all(&data).await.is_err() {
+                            let _ = control_tx
+                                .send(proto::data_packet(stream_id, proto::FLAG_RST, &[]))
+                                .await;
+                            return Err(anyhow::anyhow!("local write failed"));
+                        }
+                    }
+                    Some(StreamEvent::Fin) => {
+                        peer_fin = true;
+                        let _ = local.shutdown().await;
+                    }
+                    Some(StreamEvent::Rst) | None => break,
+                }
+            }
+        }
+
+        if local_eof && peer_fin {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+async fn dispatch_stream(
+    streams: &Arc<Mutex<HashMap<u64, StreamEntry>>>,
+    control_tx: &mpsc::Sender<Packet>,
+    body: &[u8],
+) -> bool {
+    let Some((stream_id, flags, data)) = proto::decode_data(body) else {
+        warn!("bad data frame from relay");
+        return false;
+    };
+
+    let event = match flags {
+        proto::FLAG_DATA => StreamEvent::Data(data.to_vec()),
+        proto::FLAG_FIN => StreamEvent::Fin,
+        proto::FLAG_RST => StreamEvent::Rst,
+        other => {
+            warn!("unknown data flags {other} on stream {stream_id}");
+            return false;
+        }
+    };
+
+    let sender = {
+        let guard = streams.lock().unwrap();
+        guard.get(&stream_id).map(|entry| entry.tx.clone())
+    };
+    let Some(sender) = sender else {
+        debug!("data for unknown stream {stream_id}");
+        return true;
+    };
+
+    match sender.try_send(event) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            warn!("stream {stream_id} backlog, resetting");
+            remove_stream(streams, stream_id);
+            let _ = control_tx
+                .send(proto::data_packet(stream_id, proto::FLAG_RST, &[]))
+                .await;
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            remove_stream(streams, stream_id);
+        }
+    }
+    true
+}
+
+fn remove_stream(streams: &Arc<Mutex<HashMap<u64, StreamEntry>>>, stream_id: u64) {
+    if let Some(entry) = streams.lock().unwrap().remove(&stream_id) {
+        if let Some(task) = entry.task {
+            task.abort();
+        }
+    }
+}
+
+enum StreamEvent {
+    Data(Vec<u8>),
+    Fin,
+    Rst,
 }
 
 fn now_ms() -> u64 {

@@ -13,12 +13,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Pick four free local ports instead of hardcoding (18080 is often taken).
-read -r CTRL_PORT DATA_PORT ROUTE_PORT UP_PORT < <(python3 - <<'PY'
+# Pick three free local ports instead of hardcoding (18080 is often taken).
+read -r CTRL_PORT ROUTE_PORT UP_PORT < <(python3 - <<'PY'
 import socket
 ports = []
 socks = []
-for _ in range(4):
+for _ in range(3):
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     socks.append(s)
@@ -31,11 +31,9 @@ PY
 
 cat >"$TMP/relay.toml" <<EOF
 control_listen = "127.0.0.1:$CTRL_PORT"
-data_listen    = "127.0.0.1:$DATA_PORT"
 cert = "$TMP/certs/relay.crt"
 key  = "$TMP/certs/relay.key"
 ca   = "$TMP/certs/ca.crt"
-data_timeout_ms = 3000
 
 [[route]]
 name   = "api"
@@ -43,8 +41,7 @@ listen = "127.0.0.1:$ROUTE_PORT"
 EOF
 
 cat >"$TMP/client.toml" <<EOF
-relay      = "127.0.0.1:$CTRL_PORT"
-data_relay = "127.0.0.1:$DATA_PORT"
+relay = "127.0.0.1:$CTRL_PORT"
 server_name = "localhost"
 cert = "$TMP/certs/client.crt"
 key  = "$TMP/certs/client.key"

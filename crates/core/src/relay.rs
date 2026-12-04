@@ -6,34 +6,36 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ipnet::IpNet;
-use tokio::io::{copy_bidirectional, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::config::{RelayConfig, RouteConfig};
-use crate::proto::{self, ClientMsg, RelayMsg};
+use crate::proto::{self, ClientMsg, Packet, RelayMsg};
 use crate::tls;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Global cap on concurrent *unauthenticated* TLS handshakes. Without it, a
-/// flood of half-open connections makes every accept spawn a task + buffers
-/// before the peer has proven anything. The permit is held for the whole
-/// handshake and released as soon as the connection is authenticated (or
-/// dropped), so established tunnels are never throttled.
+/// Global cap on concurrent *unauthenticated* TLS handshakes. The permit is
+/// released as soon as the TLS handshake finishes, so established tunnels are
+/// never throttled.
 const PREAUTH_MAX: usize = 512;
 const PREAUTH_WAIT: Duration = Duration::from_secs(5);
 
-type DataStream = TlsStream<TcpStream>;
+/// Outbound control/data packets waiting for the TLS writer.
+const CONTROL_QUEUE: usize = 64;
+/// Per-stream inbound frames. A stream that cannot keep up is reset instead of
+/// stalling every other stream on the connection.
+const STREAM_QUEUE: usize = 32;
+/// Read size for user sockets. Frames are capped at 64 KiB by the protocol.
+const DATA_CHUNK: usize = 16 * 1024;
 
 pub struct RelayHandle {
     pub control_addr: SocketAddr,
-    pub data_addr: SocketAddr,
     pub routes: HashMap<String, SocketAddr>,
     route_state: HashMap<String, Arc<Route>>,
     tasks: Vec<JoinHandle<()>>,
@@ -57,9 +59,7 @@ impl RelayHandle {
 
 struct State {
     routes: HashMap<String, Arc<Route>>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<DataStream>>>,
-    next_conn: AtomicU64,
-    data_timeout: Duration,
+    next_stream: AtomicU64,
     allow_clients: Option<Vec<IpNet>>,
     deny_clients: Option<Vec<IpNet>>,
     preauth: Arc<Semaphore>,
@@ -89,7 +89,21 @@ impl Route {
 #[derive(Clone)]
 struct ControlHandle {
     id: u64,
-    tx: mpsc::Sender<RelayMsg>,
+    tx: mpsc::Sender<Packet>,
+    streams: Arc<Mutex<HashMap<u64, StreamEntry>>>,
+}
+
+struct StreamEntry {
+    tx: mpsc::Sender<StreamEvent>,
+    /// Filled in right after the user pump is spawned. `None` means the entry
+    /// was inserted but the task handle is not stored yet.
+    task: Option<JoinHandle<()>>,
+}
+
+enum StreamEvent {
+    Data(Vec<u8>),
+    Fin,
+    Rst,
 }
 
 pub async fn spawn(cfg: RelayConfig) -> Result<RelayHandle> {
@@ -98,11 +112,7 @@ pub async fn spawn(cfg: RelayConfig) -> Result<RelayHandle> {
     let control_listener = TcpListener::bind(&cfg.control_listen)
         .await
         .with_context(|| format!("bind control {}", cfg.control_listen))?;
-    let data_listener = TcpListener::bind(&cfg.data_listen)
-        .await
-        .with_context(|| format!("bind data {}", cfg.data_listen))?;
     let control_addr = control_listener.local_addr()?;
-    let data_addr = data_listener.local_addr()?;
 
     let mut route_state = HashMap::new();
     let mut routes = HashMap::new();
@@ -134,9 +144,7 @@ pub async fn spawn(cfg: RelayConfig) -> Result<RelayHandle> {
 
     let state = Arc::new(State {
         routes: route_state.clone(),
-        pending: Mutex::new(HashMap::new()),
-        next_conn: AtomicU64::new(1),
-        data_timeout: Duration::from_millis(cfg.data_timeout_ms.max(100)),
+        next_stream: AtomicU64::new(1),
         allow_clients: cfg.allow,
         deny_clients: cfg.deny,
         preauth: Arc::new(Semaphore::new(PREAUTH_MAX)),
@@ -144,7 +152,8 @@ pub async fn spawn(cfg: RelayConfig) -> Result<RelayHandle> {
 
     let mut tasks = Vec::new();
 
-    // Control listener: authenticated clients register routes here.
+    // Control listener: authenticated clients register routes here, and all
+    // proxied data streams are multiplexed over this same connection.
     {
         let state = state.clone();
         let acceptor = acceptor.clone();
@@ -159,44 +168,14 @@ pub async fn spawn(cfg: RelayConfig) -> Result<RelayHandle> {
                         let state = state.clone();
                         let acceptor = acceptor.clone();
                         tokio::spawn(async move {
-                            let _permit = permit;
-                            if let Err(e) = handle_control(state, acceptor, tcp, peer).await {
+                            if let Err(e) = handle_control(state, acceptor, tcp, peer, permit).await
+                            {
                                 debug!("control {peer}: {e:#}");
                             }
                         });
                     }
                     Err(e) => {
                         warn!("control accept: {e}");
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                }
-            }
-        }));
-    }
-
-    // Data listener: one TLS connection per proxied user connection.
-    {
-        let state = state.clone();
-        let acceptor = acceptor.clone();
-        tasks.push(tokio::spawn(async move {
-            loop {
-                match data_listener.accept().await {
-                    Ok((tcp, peer)) => {
-                        let Some(permit) = preauth_slot(&state).await else {
-                            debug!("preauth gate full, dropping data from {peer}");
-                            continue;
-                        };
-                        let state = state.clone();
-                        let acceptor = acceptor.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            if let Err(e) = handle_data(state, acceptor, tcp, peer).await {
-                                debug!("data {peer}: {e:#}");
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        warn!("data accept: {e}");
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                 }
@@ -226,7 +205,6 @@ pub async fn spawn(cfg: RelayConfig) -> Result<RelayHandle> {
 
     Ok(RelayHandle {
         control_addr,
-        data_addr,
         routes,
         route_state,
         tasks,
@@ -238,6 +216,7 @@ async fn handle_control(
     acceptor: TlsAcceptor,
     tcp: TcpStream,
     peer: SocketAddr,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
     if !ip_allowed(
         &state.allow_clients,
@@ -249,65 +228,103 @@ async fn handle_control(
     }
     tcp.set_nodelay(true).ok();
 
-    let tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
-        .await
-        .context("control TLS handshake timeout")??;
+    let tls = {
+        // The permit only covers the unauthenticated handshake.
+        let _permit = permit;
+        timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
+            .await
+            .context("control TLS handshake timeout")??
+    };
 
     let (mut rd, mut wr) = tokio::io::split(tls);
-    let (tx, mut rx) = mpsc::channel::<RelayMsg>(256);
+    let (tx, mut rx) = mpsc::channel::<Packet>(CONTROL_QUEUE);
     let writer = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if proto::write_json(&mut wr, &msg).await.is_err() {
+        while let Some(packet) = rx.recv().await {
+            if proto::write_packet(&mut wr, &packet).await.is_err() {
                 break;
             }
         }
         let _ = wr.shutdown().await;
     });
 
+    let streams: Arc<Mutex<HashMap<u64, StreamEntry>>> = Arc::new(Mutex::new(HashMap::new()));
+
     info!("control connected from {peer}");
     let mut claimed: Vec<(String, u64)> = Vec::new();
 
     loop {
-        let msg: ClientMsg = match proto::read_json(&mut rd).await {
-            Ok(msg) => msg,
+        let packet = match proto::read_packet(&mut rd).await {
+            Ok(packet) => packet,
             Err(e) => {
                 debug!("control {peer} read ended: {e:#}");
                 break;
             }
         };
 
-        match msg {
-            ClientMsg::Register { name } => {
-                if let Some(route) = state.routes.get(&name) {
-                    let id = route.next_control.fetch_add(1, Ordering::SeqCst);
-                    *route.control.lock().unwrap() = Some(ControlHandle { id, tx: tx.clone() });
-                    route.online.store(true, Ordering::SeqCst);
-                    route.notify.notify_waiters();
-                    claimed.push((name.clone(), id));
-                    info!("route '{name}' claimed by {peer}");
-                    let _ = tx
-                        .send(RelayMsg::RegisterAck {
-                            name,
-                            ok: true,
-                            error: None,
-                        })
-                        .await;
-                } else {
-                    warn!("unknown route '{name}' from {peer}");
-                    let _ = tx
-                        .send(RelayMsg::RegisterAck {
-                            name,
-                            ok: false,
-                            error: Some("unknown route".into()),
-                        })
-                        .await;
+        match packet.kind {
+            proto::KIND_CONTROL => {
+                let msg: ClientMsg = match serde_json::from_slice(&packet.body) {
+                    Ok(msg) => msg,
+                    Err(e) => {
+                        warn!("bad control frame from {peer}: {e}");
+                        break;
+                    }
+                };
+
+                match msg {
+                    ClientMsg::Register { name } => {
+                        if let Some(route) = state.routes.get(&name) {
+                            let id = route.next_control.fetch_add(1, Ordering::SeqCst);
+                            *route.control.lock().unwrap() = Some(ControlHandle {
+                                id,
+                                tx: tx.clone(),
+                                streams: streams.clone(),
+                            });
+                            route.online.store(true, Ordering::SeqCst);
+                            route.notify.notify_waiters();
+                            claimed.push((name.clone(), id));
+                            info!("route '{name}' claimed by {peer}");
+                            let ack = proto::control_packet(&RelayMsg::RegisterAck {
+                                name,
+                                ok: true,
+                                error: None,
+                            })?;
+                            if tx.send(ack).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            warn!("unknown route '{name}' from {peer}");
+                            let ack = proto::control_packet(&RelayMsg::RegisterAck {
+                                name,
+                                ok: false,
+                                error: Some("unknown route".into()),
+                            })?;
+                            if tx.send(ack).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    ClientMsg::Ping { ts } => {
+                        let pong = proto::control_packet(&RelayMsg::Pong { ts })?;
+                        if tx.send(pong).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
-            ClientMsg::Ping { ts } => {
-                let _ = tx.send(RelayMsg::Pong { ts }).await;
+            proto::KIND_DATA => {
+                let Some((stream_id, flags, data)) = proto::decode_data(&packet.body) else {
+                    warn!("bad data frame from {peer}");
+                    break;
+                };
+                if !dispatch_stream(&streams, &tx, stream_id, flags, data).await {
+                    warn!("bad data flags from {peer}");
+                    break;
+                }
             }
-            ClientMsg::Hello { .. } => {
-                debug!("ignoring hello on control channel from {peer}");
+            other => {
+                warn!("unknown packet kind {other} from {peer}");
+                break;
             }
         }
     }
@@ -322,45 +339,77 @@ async fn handle_control(
             }
         }
     }
+
+    // Abort every user pump so a blocked user write cannot outlive the control
+    // connection. Dropping the entry also closes its inbound channel.
+    let pending: Vec<_> = {
+        let mut guard = streams.lock().unwrap();
+        guard.drain().map(|(_, entry)| entry).collect()
+    };
+    for entry in pending {
+        if let Some(task) = entry.task {
+            task.abort();
+        }
+    }
+
     writer.abort();
     Ok(())
 }
 
-async fn handle_data(
-    state: Arc<State>,
-    acceptor: TlsAcceptor,
-    tcp: TcpStream,
-    peer: SocketAddr,
-) -> Result<()> {
-    tcp.set_nodelay(true).ok();
-    let mut tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
-        .await
-        .context("data TLS handshake timeout")??;
-
-    let msg: ClientMsg = timeout(HANDSHAKE_TIMEOUT, proto::read_json(&mut tls))
-        .await
-        .context("data hello timeout")??;
-
-    let ClientMsg::Hello { conn_id } = msg else {
-        anyhow::bail!("expected hello from {peer}");
+async fn dispatch_stream(
+    streams: &Arc<Mutex<HashMap<u64, StreamEntry>>>,
+    control_tx: &mpsc::Sender<Packet>,
+    stream_id: u64,
+    flags: u8,
+    data: &[u8],
+) -> bool {
+    let event = match flags {
+        proto::FLAG_DATA => StreamEvent::Data(data.to_vec()),
+        proto::FLAG_FIN => StreamEvent::Fin,
+        proto::FLAG_RST => StreamEvent::Rst,
+        other => {
+            warn!("unknown data flags {other} on stream {stream_id}");
+            return false;
+        }
     };
 
-    let waiter = state.pending.lock().unwrap().remove(&conn_id);
-    match waiter {
-        Some(tx) => {
-            if tx.send(tls).is_err() {
-                debug!("conn {conn_id}: inbound side already gone");
-            }
+    let sender = {
+        let guard = streams.lock().unwrap();
+        guard.get(&stream_id).map(|entry| entry.tx.clone())
+    };
+    let Some(sender) = sender else {
+        debug!("data for unknown stream {stream_id}");
+        return true;
+    };
+
+    match sender.try_send(event) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            warn!("stream {stream_id} backlog, resetting");
+            remove_stream(streams, stream_id);
+            let _ = control_tx
+                .send(proto::data_packet(stream_id, proto::FLAG_RST, &[]))
+                .await;
         }
-        None => debug!("conn {conn_id}: no pending inbound (from {peer})"),
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            remove_stream(streams, stream_id);
+        }
     }
-    Ok(())
+    true
+}
+
+fn remove_stream(streams: &Arc<Mutex<HashMap<u64, StreamEntry>>>, stream_id: u64) {
+    if let Some(entry) = streams.lock().unwrap().remove(&stream_id) {
+        if let Some(task) = entry.task {
+            task.abort();
+        }
+    }
 }
 
 async fn handle_inbound(
     state: Arc<State>,
     route: Arc<Route>,
-    mut inbound: TcpStream,
+    inbound: TcpStream,
     peer: SocketAddr,
 ) {
     let ip = peer.ip().to_canonical();
@@ -376,38 +425,130 @@ async fn handle_inbound(
         return;
     };
 
-    let conn_id = state.next_conn.fetch_add(1, Ordering::SeqCst);
-    let (tx, rx) = oneshot::channel();
-    state.pending.lock().unwrap().insert(conn_id, tx);
+    let stream_id = state.next_stream.fetch_add(1, Ordering::SeqCst);
+    let (tx, rx) = mpsc::channel::<StreamEvent>(STREAM_QUEUE);
+    control
+        .streams
+        .lock()
+        .unwrap()
+        .insert(stream_id, StreamEntry { tx, task: None });
 
-    if control
-        .tx
-        .send(RelayMsg::Open {
-            name: route.name.clone(),
-            conn_id,
-        })
-        .await
-        .is_err()
-    {
-        state.pending.lock().unwrap().remove(&conn_id);
+    let open = match proto::control_packet(&RelayMsg::Open {
+        name: route.name.clone(),
+        stream_id,
+    }) {
+        Ok(packet) => packet,
+        Err(e) => {
+            remove_stream(&control.streams, stream_id);
+            warn!("'{}' encode open: {e:#}", route.name);
+            return;
+        }
+    };
+
+    // Send `open` before the user pump starts reading, otherwise the client
+    // could receive DATA for a stream it has not created yet.
+    if control.tx.send(open).await.is_err() {
+        remove_stream(&control.streams, stream_id);
         warn!("'{}' control channel closed", route.name);
         return;
     }
 
-    match timeout(state.data_timeout, rx).await {
-        Ok(Ok(mut data)) => match copy_bidirectional(&mut inbound, &mut data).await {
-            Ok((up, down)) => debug!(
-                "'{}' {peer} closed ({up} bytes up, {down} bytes down)",
-                route.name
-            ),
-            Err(e) => debug!("'{}' {peer} copy error: {e}", route.name),
-        },
-        Ok(Err(_)) => debug!("'{}' {peer}: data waiter cancelled", route.name),
-        Err(_) => {
-            state.pending.lock().unwrap().remove(&conn_id);
-            debug!("'{}' {peer}: data connection timeout", route.name);
+    // The client may have reset the stream (or the control connection may have
+    // died) while `open` was in flight.
+    if !control.streams.lock().unwrap().contains_key(&stream_id) {
+        return;
+    }
+
+    let task = tokio::spawn(pump_user(
+        control.streams.clone(),
+        control.tx.clone(),
+        stream_id,
+        route.name.clone(),
+        inbound,
+        rx,
+    ));
+
+    // The pump can finish (and remove its own entry) before we store the
+    // handle. In that case there is nothing to abort.
+    {
+        let mut guard = control.streams.lock().unwrap();
+        if let Some(entry) = guard.get_mut(&stream_id) {
+            entry.task = Some(task);
+        } else {
+            task.abort();
         }
     }
+}
+
+async fn pump_user(
+    streams: Arc<Mutex<HashMap<u64, StreamEntry>>>,
+    control_tx: mpsc::Sender<Packet>,
+    stream_id: u64,
+    name: String,
+    mut user: TcpStream,
+    mut rx: mpsc::Receiver<StreamEvent>,
+) {
+    let mut buf = vec![0u8; DATA_CHUNK];
+    let mut user_eof = false;
+    let mut peer_fin = false;
+
+    loop {
+        tokio::select! {
+            res = user.read(&mut buf), if !user_eof => {
+                match res {
+                    Ok(0) => {
+                        user_eof = true;
+                        if control_tx
+                            .send(proto::data_packet(stream_id, proto::FLAG_FIN, &[]))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(n) => {
+                        if control_tx
+                            .send(proto::data_packet(stream_id, proto::FLAG_DATA, &buf[..n]))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        debug!("'{name}' #{stream_id} user read: {e}");
+                        let _ = control_tx
+                            .send(proto::data_packet(stream_id, proto::FLAG_RST, &[]))
+                            .await;
+                        break;
+                    }
+                }
+            }
+            event = rx.recv() => {
+                match event {
+                    Some(StreamEvent::Data(data)) => {
+                        if user.write_all(&data).await.is_err() {
+                            let _ = control_tx
+                                .send(proto::data_packet(stream_id, proto::FLAG_RST, &[]))
+                                .await;
+                            break;
+                        }
+                    }
+                    Some(StreamEvent::Fin) => {
+                        peer_fin = true;
+                        let _ = user.shutdown().await;
+                    }
+                    Some(StreamEvent::Rst) | None => break,
+                }
+            }
+        }
+
+        if user_eof && peer_fin {
+            break;
+        }
+    }
+
+    streams.lock().unwrap().remove(&stream_id);
 }
 
 fn ip_allowed(allow: &Option<Vec<IpNet>>, deny: &Option<Vec<IpNet>>, ip: IpAddr) -> bool {

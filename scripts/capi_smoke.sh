@@ -20,11 +20,11 @@ command -v g++ >/dev/null || { echo "g++ is required" >&2; exit 1; }
 g++ -std=c++17 -Wall -Wextra -Werror -Iinclude examples/cpp/frpc_demo.cpp \
     -L"$BIN" -lfrpc -Wl,-rpath,"$BIN" -o "$TMP/frpc_demo"
 
-read -r CTRL_PORT DATA_PORT ROUTE_PORT UP_PORT < <(python3 - <<'PY'
+read -r CTRL_PORT ROUTE_PORT UP_PORT < <(python3 - <<'PY'
 import socket
 ports = []
 socks = []
-for _ in range(4):
+for _ in range(3):
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     socks.append(s)
@@ -37,25 +37,22 @@ PY
 
 cat >"$TMP/relay.toml" <<EOF
 control_listen = "127.0.0.1:$CTRL_PORT"
-data_listen    = "127.0.0.1:$DATA_PORT"
 cert = "$TMP/certs/relay.crt"
 key  = "$TMP/certs/relay.key"
 ca   = "$TMP/certs/ca.crt"
-data_timeout_ms = 3000
 
 [[route]]
 name   = "api"
 listen = "127.0.0.1:$ROUTE_PORT"
 EOF
 
-python3 - "$CTRL_PORT" "$DATA_PORT" "$TMP" "$UP_PORT" >"$TMP/client.json" <<'PY'
+python3 - "$CTRL_PORT" "$TMP" "$UP_PORT" >"$TMP/client.json" <<'PY'
 import json
 import sys
 
-ctrl, data, tmp, up = sys.argv[1:]
+ctrl, tmp, up = sys.argv[1:]
 print(json.dumps({
     "relay": f"127.0.0.1:{ctrl}",
-    "data_relay": f"127.0.0.1:{data}",
     "server_name": "localhost",
     "cert": f"{tmp}/certs/client.crt",
     "key": f"{tmp}/certs/client.key",

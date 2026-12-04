@@ -2,6 +2,7 @@
  * libfrps — C ABI for the rtunnel relay.
  *
  * The config is a JSON object with the same fields as examples/relay.json.
+ * Control messages and all proxied streams share one mTLS connection.
  * Build with: cargo build --release
  * Link with:  -L target/release -lfrps
  *
@@ -20,7 +21,7 @@ extern "C" {
 
 typedef struct FrpsHandle FrpsHandle;
 
-/* ABI version, currently 1. Check this after loading the library. */
+/* ABI version, currently 2. Check this after loading the library. */
 uint32_t frps_abi_version(void);
 
 /*
@@ -43,8 +44,8 @@ void frps_free(FrpsHandle *handle);
 
 /*
  * JSON snapshot: {"role":"frps","running":bool,
- * "control":"ip:port","data":"ip:port","routes":{"name":"ip:port"}}.
- * `control`/`data`/`routes` are null until started.
+ * "control":"ip:port","routes":{"name":"ip:port"}}.
+ * `control`/`routes` are null until started.
  * Returns a string owned by the caller; release it with frps_string_free().
  */
 char *frps_status_json(const FrpsHandle *handle);

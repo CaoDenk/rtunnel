@@ -15,8 +15,8 @@ Only the latest release on `main` is supported while the project is pre-1.0.
 
 ## Deployment assumptions
 
-- Both control and data channels require mutual TLS. There is no plaintext
-  mode and no shared token.
+- The single control connection requires mutual TLS and carries all
+  multiplexed streams. There is no plaintext mode and no shared token.
 - Per-route `allow` / `deny` lists are enforced against the real TCP peer
   address. If you put a load balancer in front, the relay sees the LB address;
   use TCP passthrough or terminate the LB with PROXY protocol support (not yet

@@ -1,6 +1,5 @@
 {
   "relay": "relay.example.com:7000",
-  "data_relay": "relay.example.com:7001",
   "server_name": "relay.example.com",
   "cert": "certs/client.crt",
   "key": "certs/client.key",

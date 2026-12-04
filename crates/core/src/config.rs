@@ -5,10 +5,6 @@ use anyhow::{Context, Result};
 use ipnet::IpNet;
 use serde::Deserialize;
 
-fn default_data_timeout_ms() -> u64 {
-    5_000
-}
-
 fn default_reconnect_ms() -> u64 {
     1_000
 }
@@ -19,10 +15,9 @@ fn default_heartbeat_ms() -> u64 {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RelayConfig {
-    /// Where tunnel clients connect (mTLS control channel).
+    /// Where tunnel clients connect. Control messages and multiplexed data
+    /// streams share this single mTLS connection.
     pub control_listen: String,
-    /// Where tunnel clients open per-connection data channels (mTLS).
-    pub data_listen: String,
     pub cert: PathBuf,
     pub key: PathBuf,
     /// CA used to verify client certificates.
@@ -34,8 +29,6 @@ pub struct RelayConfig {
     /// allow entry cannot silently swallow an explicit deny.
     #[serde(default)]
     pub deny: Option<Vec<IpNet>>,
-    #[serde(default = "default_data_timeout_ms")]
-    pub data_timeout_ms: u64,
     #[serde(default)]
     pub route: Vec<RouteConfig>,
 }
@@ -56,10 +49,8 @@ pub struct RouteConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ClientConfig {
-    /// host:port of the control listener.
+    /// host:port of the relay's control listener.
     pub relay: String,
-    /// host:port of the data listener (usually the same host, another port).
-    pub data_relay: String,
     /// TLS server name to validate; must be present in the relay cert SANs.
     pub server_name: String,
     pub cert: PathBuf,

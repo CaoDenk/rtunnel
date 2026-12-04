@@ -58,6 +58,9 @@ fn c_abi_end_to_end() {
     // The C ABI takes raw pointers and owns handles; driving it from Rust is
     // inherently unsafe. The test upholds the preconditions.
     unsafe {
+        assert_eq!(frpc::frpc_abi_version(), 2);
+        assert_eq!(frps::frps_abi_version(), 2);
+
         let rt = Runtime::new().expect("test runtime");
         let dir = tempfile::tempdir().expect("tempdir");
         let certs = rtunnel::cert::generate(
@@ -69,11 +72,9 @@ fn c_abi_end_to_end() {
 
         let relay_json = serde_json::json!({
             "control_listen": "127.0.0.1:0",
-            "data_listen": "127.0.0.1:0",
             "cert": certs.relay_cert.clone(),
             "key": certs.relay_key.clone(),
             "ca": certs.ca.clone(),
-            "data_timeout_ms": 3000,
             "route": [{ "name": "api", "listen": "127.0.0.1:0" }]
         })
         .to_string();
@@ -106,7 +107,6 @@ fn c_abi_end_to_end() {
             .as_str()
             .expect("control addr")
             .to_string();
-        let data = status["data"].as_str().expect("data addr").to_string();
         let route: SocketAddr = status["routes"]["api"]
             .as_str()
             .expect("route addr")
@@ -115,7 +115,6 @@ fn c_abi_end_to_end() {
 
         let client_json = serde_json::json!({
             "relay": control,
-            "data_relay": data,
             "server_name": "localhost",
             "cert": certs.client_cert.clone(),
             "key": certs.client_key.clone(),

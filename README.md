@@ -9,17 +9,22 @@ behind NAT, with per-route source-IP allowlists.
 
 ```
                       public host (relay)                 private host (client)
- user ──TCP──▶ :18080 ── allow[] ──▶ open(conn_id) ══▶ client ──▶ 127.0.0.1:8080
-                                      data (mTLS)  ══▶
+ user ──TCP──▶ :18080 ── allow[] ──▶ stream 1 ─┐
+                                                ├─ mTLS control (mux) ─▶ client ─▶ 127.0.0.1:8080
+ user ──TCP──▶ :2222  ── allow[] ──▶ stream 2 ─┘                    └───▶ 127.0.0.1:22
 ```
 
 ## Status
 
-- relay + client: working, e2e tested (12 tests, real TLS and sockets)
+- relay + client: working, e2e tested (18 tests, real TLS and sockets)
 - ACL: per-route and per-client `allow` / `deny`, deny evaluated first
-- protocol: v1, frozen enough to implement against (`docs/protocol.md`)
+- protocol: v2, multiplexed streams over one mTLS control connection
 - C ABI: `libfrpc` / `libfrps` (`cdylib` + `staticlib`), headers + C++/Python demos
-- next: UDP, multiplexing, PROXY protocol
+- next: UDP, PROXY protocol
+
+> v2 is not wire-compatible with v1: upgrade relay and client together. The
+> old `data_listen` / `data_relay` config keys are no longer used; only
+> `control_listen` needs to be reachable by clients.
 
 The tunnel logic is written **once**, in Rust. The C ABI is a boundary, not a
 second implementation: the CLI binaries and the shared libraries all use the
@@ -53,12 +58,15 @@ only needed to issue more certs; keep it offline.
 - The client opens one long-lived mTLS **control** connection and registers
   each `[[service]]` by name.
 - When a user connects to a route port, the relay checks that route's `allow`
-  list, sends `open {name, conn_id}` on the control connection, and waits for
-  the client to open a matching mTLS **data** connection.
-- The two sockets are then piped with half-close propagation.
+  list, allocates a `stream_id`, and sends `open {name, stream_id}`.
+- The client dials the local service. Both sides then exchange `DATA` frames
+  for that stream on the same control connection; `FIN` is a half-close and
+  `RST` aborts one stream.
+- Streams are independent: one slow stream is reset rather than blocking the
+  others, and the shared writer applies TCP backpressure to the sender.
 
-One data connection per user connection: no mux, no shared state, no head-of-line
-blocking. At single-user scale this is the simplest thing that is correct.
+One mTLS connection, many streams. There is no extra data port to expose, and
+all route traffic is authenticated by the same client certificate.
 
 ## Configuration
 
@@ -66,13 +74,11 @@ blocking. At single-user scale this is the simplest thing that is correct.
 
 | key | meaning |
 |---|---|
-| `control_listen` | address clients connect to for control |
-| `data_listen` | address clients connect to for data |
+| `control_listen` | address clients connect to; carries control + stream data |
 | `cert` / `key` | relay certificate and key |
 | `ca` | CA used to verify client certificates |
 | `allow` | optional CIDR list of client source IPs |
 | `deny` | CIDR list always rejected; checked **before** `allow` |
-| `data_timeout_ms` | how long a user waits for the data connection |
 | `[[route]] name` | logical name the client registers |
 | `[[route]] listen` | public listen address |
 | `[[route]] allow` | optional CIDR list of **user** source IPs |
@@ -82,8 +88,7 @@ blocking. At single-user scale this is the simplest thing that is correct.
 
 | key | meaning |
 |---|---|
-| `relay` | control `host:port` |
-| `data_relay` | data `host:port` |
+| `relay` | control `host:port`; carries control + stream data |
 | `server_name` | TLS name to validate against relay SANs |
 | `cert` / `key` / `ca` | client identity and trust root |
 | `reconnect_ms` | reconnect delay |
@@ -98,14 +103,16 @@ on `[[route]] allow`.
 
 ## Security model
 
-- mTLS on both channels; no plaintext mode, no shared token to leak.
+- mTLS on the control connection, which carries every stream; no plaintext
+  mode, no shared token to leak.
 - Certificates are issued by a private CA; the client pins that CA, so a
   compromised public CA cannot impersonate the relay.
 - `[[route]] allow` is checked before any bytes reach the client.
 - `[[route]] deny` is evaluated first, so `allow = ["0.0.0.0/0"]` cannot
   accidentally override an explicit deny.
-- Frame length is validated against a 64 KiB cap before allocation.
-- Handshakes have a 10 s timeout; inbound users have `data_timeout_ms`.
+- Packet length is validated against a 64 KiB cap before allocation, including
+  data frames.
+- TLS handshakes and local service connects have 10 s timeouts.
 - The relay never forwards to arbitrary destinations: the client only dials
   the `local` addresses from its own config.
 
@@ -203,7 +210,7 @@ API (the relay has the same shape with `frps_`):
 
 | function | meaning |
 |---|---|
-| `frpc_abi_version()` | ABI version, currently `1` |
+| `frpc_abi_version()` | ABI version, currently `2` |
 | `frpc_new(json)` | parse config, allocate handle; no threads |
 | `frpc_start(h)` | start a background runtime; non-blocking |
 | `frpc_stop(h, ms)` | stop and shut down; `ms <= 0` means no wait |
@@ -246,7 +253,8 @@ on the roadmap.
 
 ## Roadmap
 
-1. optional multiplexing over the control connection (drop the extra port)
+1. explicit per-stream flow-control windows (replace reset-on-backlog)
 2. per-route byte counters and a `/status` endpoint
 3. C log callback
-4. UDP
+4. PROXY protocol
+5. UDP

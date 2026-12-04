@@ -2,6 +2,7 @@
  * libfrpc — C ABI for the rtunnel client.
  *
  * The config is a JSON object with the same fields as examples/client.json.
+ * Control messages and all proxied streams share one mTLS connection.
  * Build with: cargo build --release
  * Link with:  -L target/release -lfrpc
  *
@@ -20,7 +21,7 @@ extern "C" {
 
 typedef struct FrpcHandle FrpcHandle;
 
-/* ABI version, currently 1. Check this after loading the library. */
+/* ABI version, currently 2. Check this after loading the library. */
 uint32_t frpc_abi_version(void);
 
 /*
@@ -41,7 +42,7 @@ void frpc_free(FrpcHandle *handle);
 
 /*
  * JSON snapshot: {"role":"frpc","running":bool,"relay":...,
- * "data_relay":...,"services":[{"name":...,"local":...}]}.
+ * "services":[{"name":...,"local":...}]}.
  * Returns a string owned by the caller; release it with frpc_string_free().
  * Returns NULL on error.
  */

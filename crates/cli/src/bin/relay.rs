@@ -18,7 +18,7 @@ async fn main() -> Result<()> {
     let cfg: rtunnel::config::RelayConfig = rtunnel::config::load(&args.config)?;
     let handle = rtunnel::relay::spawn(cfg).await?;
 
-    tracing::info!(control = %handle.control_addr, data = %handle.data_addr, "relay listening");
+    tracing::info!(control = %handle.control_addr, "relay listening");
     for (name, addr) in &handle.routes {
         tracing::info!("route '{name}' listening on {addr}");
     }

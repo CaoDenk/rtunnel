@@ -26,7 +26,7 @@ struct Running {
 
 #[no_mangle]
 pub extern "C" fn frps_abi_version() -> u32 {
-    1
+    2
 }
 
 #[no_mangle]
@@ -159,7 +159,7 @@ pub unsafe extern "C" fn frps_status_json(handle: *const FrpsHandle) -> *mut c_c
             .lock()
             .map_err(|_| "handle mutex poisoned".to_string())?;
 
-        let (running, control, data, routes) = match guard.as_ref() {
+        let (running, control, routes) = match guard.as_ref() {
             Some(running) => {
                 let routes: BTreeMap<String, String> = running
                     .relay
@@ -170,18 +170,16 @@ pub unsafe extern "C" fn frps_status_json(handle: *const FrpsHandle) -> *mut c_c
                 (
                     true,
                     Some(running.relay.control_addr.to_string()),
-                    Some(running.relay.data_addr.to_string()),
                     Some(routes),
                 )
             }
-            None => (false, None, None, None),
+            None => (false, None, None),
         };
 
         let doc = serde_json::json!({
             "role": "frps",
             "running": running,
             "control": control,
-            "data": data,
             "routes": routes,
         });
         CString::new(doc.to_string())

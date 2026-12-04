@@ -1,6 +1,5 @@
 # rtunnel client — runs next to the service you want to expose.
-relay      = "relay.example.com:7000"
-data_relay = "relay.example.com:7001"
+relay = "relay.example.com:7000"
 
 # Must be present in the relay certificate SANs.
 server_name = "relay.example.com"
