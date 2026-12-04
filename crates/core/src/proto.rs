@@ -22,8 +22,9 @@
 //! +----------------+--------+----------------------+
 //! ```
 //!
-//! Flags are `DATA=0`, `FIN=1`, `RST=2`. `FIN` is a half-close, not a full
-//! close; the opposite direction may keep flowing.
+//! Flags are `DATA=0`, `FIN=1`, `RST=2`, `WINDOW=3`. `FIN` is a half-close,
+//! not a full close; the opposite direction may keep flowing. `WINDOW` carries
+//! a `u32` byte count and replenishes the peer's send credit for this stream.
 
 use std::io;
 
@@ -41,6 +42,7 @@ pub const KIND_DATA: u8 = 1;
 pub const FLAG_DATA: u8 = 0;
 pub const FLAG_FIN: u8 = 1;
 pub const FLAG_RST: u8 = 2;
+pub const FLAG_WINDOW: u8 = 3;
 
 /// `u64 stream_id` + `u8 flags`.
 pub const DATA_HEADER: usize = 9;
@@ -145,6 +147,17 @@ pub fn data_packet(stream_id: u64, flags: u8, data: &[u8]) -> Packet {
     }
 }
 
+pub fn window_packet(stream_id: u64, bytes: u32) -> Packet {
+    let mut body = Vec::with_capacity(DATA_HEADER + 4);
+    body.extend_from_slice(&stream_id.to_be_bytes());
+    body.push(FLAG_WINDOW);
+    body.extend_from_slice(&bytes.to_be_bytes());
+    Packet {
+        kind: KIND_DATA,
+        body,
+    }
+}
+
 pub fn decode_data(body: &[u8]) -> Option<(u64, u8, &[u8])> {
     if body.len() < DATA_HEADER {
         return None;
@@ -152,6 +165,13 @@ pub fn decode_data(body: &[u8]) -> Option<(u64, u8, &[u8])> {
     let stream_id = u64::from_be_bytes(body[..8].try_into().ok()?);
     let flags = body[8];
     Some((stream_id, flags, &body[DATA_HEADER..]))
+}
+
+pub fn decode_window(data: &[u8]) -> Option<u32> {
+    if data.len() != 4 {
+        return None;
+    }
+    Some(u32::from_be_bytes(data.try_into().ok()?))
 }
 
 #[cfg(test)]
@@ -184,6 +204,25 @@ mod tests {
         assert_eq!(stream_id, 7);
         assert_eq!(flags, FLAG_DATA);
         assert_eq!(data, b"hello");
+    }
+
+    #[tokio::test]
+    async fn window_packet_roundtrip() {
+        let packet = window_packet(7, 16 * 1024);
+        let mut buf = Vec::new();
+        write_packet(&mut buf, &packet).await.unwrap();
+        let got = read_packet(&mut &buf[..]).await.unwrap();
+        assert_eq!(got.kind, KIND_DATA);
+        let (stream_id, flags, data) = decode_data(&got.body).unwrap();
+        assert_eq!(stream_id, 7);
+        assert_eq!(flags, FLAG_WINDOW);
+        assert_eq!(decode_window(data), Some(16 * 1024));
+    }
+
+    #[test]
+    fn window_rejects_wrong_length() {
+        assert!(decode_window(&[0u8; 3]).is_none());
+        assert!(decode_window(&[0u8; 5]).is_none());
     }
 
     #[tokio::test]

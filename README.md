@@ -16,9 +16,9 @@ behind NAT, with per-route source-IP allowlists.
 
 ## Status
 
-- relay + client: working, e2e tested (18 tests, real TLS and sockets)
+- relay + client: working, e2e tested (22 tests, real TLS and sockets)
 - ACL: per-route and per-client `allow` / `deny`, deny evaluated first
-- protocol: v2, multiplexed streams over one mTLS control connection
+- protocol: v2, multiplexed streams with per-stream 256 KiB credit windows
 - C ABI: `libfrpc` / `libfrps` (`cdylib` + `staticlib`), headers + C++/Python demos
 - next: UDP, PROXY protocol
 
@@ -62,8 +62,9 @@ only needed to issue more certs; keep it offline.
 - The client dials the local service. Both sides then exchange `DATA` frames
   for that stream on the same control connection; `FIN` is a half-close and
   `RST` aborts one stream.
-- Streams are independent: one slow stream is reset rather than blocking the
-  others, and the shared writer applies TCP backpressure to the sender.
+- Streams are independent: each direction has a 256 KiB credit window, so a
+  slow consumer backpressures only its own stream. A peer that ignores the
+  window is reset.
 
 One mTLS connection, many streams. There is no extra data port to expose, and
 all route traffic is authenticated by the same client certificate.
@@ -253,8 +254,7 @@ on the roadmap.
 
 ## Roadmap
 
-1. explicit per-stream flow-control windows (replace reset-on-backlog)
-2. per-route byte counters and a `/status` endpoint
-3. C log callback
-4. PROXY protocol
-5. UDP
+1. per-route byte counters and a `/status` endpoint
+2. C log callback
+3. PROXY protocol
+4. UDP

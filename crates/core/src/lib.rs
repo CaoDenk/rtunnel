@@ -4,6 +4,7 @@
 pub mod cert;
 pub mod client;
 pub mod config;
+mod flow;
 pub mod proto;
 pub mod relay;
 pub mod tls;

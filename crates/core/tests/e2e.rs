@@ -137,6 +137,25 @@ async fn read_until_eof_server() -> SocketAddr {
     addr
 }
 
+async fn blackhole_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                // Hold the connection without reading; the client-side socket
+                // buffers eventually fill and exercise flow control.
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                drop(sock);
+            });
+        }
+    });
+    addr
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn proxies_tcp_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
@@ -224,6 +243,139 @@ async fn concurrent_connections_and_large_payload() {
         handle.await.unwrap();
     }
 
+    client.abort();
+    relay.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flow_control_large_transfer() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = make_certs(dir.path());
+    let echo = echo_server().await;
+
+    let relay = rtunnel::relay::spawn(relay_cfg(&certs, None, None))
+        .await
+        .unwrap();
+    let route = *relay.routes.get("api").unwrap();
+    let client = rtunnel::client::spawn(client_cfg(&certs, &relay, echo)).unwrap();
+    assert!(
+        relay.wait_client("api", Duration::from_secs(5)).await,
+        "client never registered"
+    );
+
+    let sock = TcpStream::connect(route).await.unwrap();
+    let (mut rd, mut wr) = sock.into_split();
+
+    // 1 MiB is four times the 256 KiB initial window, so the sender must wait
+    // for WINDOW updates instead of relying on the old reset-on-backlog path.
+    let payload: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let sent = payload.clone();
+    let writer = tokio::spawn(async move {
+        wr.write_all(&sent).await.unwrap();
+        wr
+    });
+
+    let mut got = vec![0u8; payload.len()];
+    let mut off = 0;
+    while off < got.len() {
+        let n = (got.len() - off).min(16 * 1024);
+        timeout(
+            Duration::from_secs(10),
+            rd.read_exact(&mut got[off..off + n]),
+        )
+        .await
+        .expect("read timeout")
+        .expect("read error");
+        off += n;
+        // Read slowly enough that the relay's user socket fills and the
+        // windows have to be replenished.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(got, payload);
+    drop(writer.await.unwrap());
+
+    client.abort();
+    relay.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_stream_does_not_block_fast_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = make_certs(dir.path());
+    let slow = blackhole_server().await;
+    let fast = echo_server().await;
+
+    let relay = rtunnel::relay::spawn(relay_cfg_with_routes(
+        &certs,
+        vec![route_cfg("slow", None, None), route_cfg("fast", None, None)],
+    ))
+    .await
+    .unwrap();
+    let slow_route = *relay.routes.get("slow").unwrap();
+    let fast_route = *relay.routes.get("fast").unwrap();
+
+    let client = rtunnel::client::spawn(client_cfg_with_services(
+        &certs,
+        &relay,
+        vec![
+            ServiceConfig {
+                name: "slow".into(),
+                local: slow.to_string(),
+            },
+            ServiceConfig {
+                name: "fast".into(),
+                local: fast.to_string(),
+            },
+        ],
+    ))
+    .unwrap();
+
+    assert!(
+        relay.wait_client("slow", Duration::from_secs(5)).await,
+        "slow service never registered"
+    );
+    assert!(
+        relay.wait_client("fast", Duration::from_secs(5)).await,
+        "fast service never registered"
+    );
+
+    let slow_sock = TcpStream::connect(slow_route).await.unwrap();
+    let (mut slow_rd, mut slow_wr) = slow_sock.into_split();
+    let slow_writer = tokio::spawn(async move {
+        // Larger than all kernel and tunnel buffers combined, so the writer
+        // must eventually block instead of completing.
+        let payload = vec![0u8; 32 * 1024 * 1024];
+        let _ = slow_wr.write_all(&payload).await;
+        slow_wr
+    });
+
+    // Let the slow stream fill its local socket and exhaust its send window.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !slow_writer.is_finished(),
+        "slow writer completed; its buffers never filled"
+    );
+
+    // A second stream must still make progress while the first is stalled.
+    let mut fast_sock = TcpStream::connect(fast_route).await.unwrap();
+    fast_sock.write_all(b"fast").await.unwrap();
+    let mut buf = [0u8; 4];
+    timeout(Duration::from_secs(5), fast_sock.read_exact(&mut buf))
+        .await
+        .expect("fast stream blocked behind slow stream")
+        .expect("fast read error");
+    assert_eq!(&buf, b"fast");
+
+    // A reset would close the slow user socket, making this read return
+    // immediately instead of timing out.
+    let mut one = [0u8; 1];
+    let res = timeout(Duration::from_millis(300), slow_rd.read(&mut one)).await;
+    assert!(
+        res.is_err(),
+        "slow stream was reset instead of backpressured: {res:?}"
+    );
+
+    slow_writer.abort();
     client.abort();
     relay.abort();
 }

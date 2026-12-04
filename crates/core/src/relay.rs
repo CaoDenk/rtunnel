@@ -15,6 +15,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::config::{RelayConfig, RouteConfig};
+use crate::flow::SendWindow;
 use crate::proto::{self, ClientMsg, Packet, RelayMsg};
 use crate::tls;
 
@@ -95,6 +96,8 @@ struct ControlHandle {
 
 struct StreamEntry {
     tx: mpsc::Sender<StreamEvent>,
+    /// Credit for data this side sends to the peer.
+    window: Arc<SendWindow>,
     /// Filled in right after the user pump is spawned. `None` means the entry
     /// was inserted but the task handle is not stored yet.
     task: Option<JoinHandle<()>>,
@@ -103,7 +106,6 @@ struct StreamEntry {
 enum StreamEvent {
     Data(Vec<u8>),
     Fin,
-    Rst,
 }
 
 pub async fn spawn(cfg: RelayConfig) -> Result<RelayHandle> {
@@ -363,10 +365,44 @@ async fn dispatch_stream(
     flags: u8,
     data: &[u8],
 ) -> bool {
+    // RST aborts the stream immediately. Aborting the task also cancels any
+    // pending window wait, so a reset stream cannot linger.
+    if flags == proto::FLAG_RST {
+        if !data.is_empty() {
+            warn!("RST with payload on stream {stream_id}");
+            return false;
+        }
+        remove_stream(streams, stream_id);
+        return true;
+    }
+
+    // WINDOW only updates credit; it never reaches the stream task's queue.
+    if flags == proto::FLAG_WINDOW {
+        let Some(bytes) = proto::decode_window(data) else {
+            warn!("bad WINDOW frame on stream {stream_id}");
+            return false;
+        };
+        let window = {
+            let guard = streams.lock().unwrap();
+            guard.get(&stream_id).map(|entry| entry.window.clone())
+        };
+        if let Some(window) = window {
+            window.add(bytes as usize);
+        } else {
+            debug!("window for unknown stream {stream_id}");
+        }
+        return true;
+    }
+
     let event = match flags {
         proto::FLAG_DATA => StreamEvent::Data(data.to_vec()),
-        proto::FLAG_FIN => StreamEvent::Fin,
-        proto::FLAG_RST => StreamEvent::Rst,
+        proto::FLAG_FIN => {
+            if !data.is_empty() {
+                warn!("FIN with payload on stream {stream_id}");
+                return false;
+            }
+            StreamEvent::Fin
+        }
         other => {
             warn!("unknown data flags {other} on stream {stream_id}");
             return false;
@@ -427,11 +463,15 @@ async fn handle_inbound(
 
     let stream_id = state.next_stream.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = mpsc::channel::<StreamEvent>(STREAM_QUEUE);
-    control
-        .streams
-        .lock()
-        .unwrap()
-        .insert(stream_id, StreamEntry { tx, task: None });
+    let window = Arc::new(SendWindow::new());
+    control.streams.lock().unwrap().insert(
+        stream_id,
+        StreamEntry {
+            tx,
+            window: window.clone(),
+            task: None,
+        },
+    );
 
     let open = match proto::control_packet(&RelayMsg::Open {
         name: route.name.clone(),
@@ -462,6 +502,7 @@ async fn handle_inbound(
     let task = tokio::spawn(pump_user(
         control.streams.clone(),
         control.tx.clone(),
+        window,
         stream_id,
         route.name.clone(),
         inbound,
@@ -483,6 +524,7 @@ async fn handle_inbound(
 async fn pump_user(
     streams: Arc<Mutex<HashMap<u64, StreamEntry>>>,
     control_tx: mpsc::Sender<Packet>,
+    window: Arc<SendWindow>,
     stream_id: u64,
     name: String,
     mut user: TcpStream,
@@ -507,6 +549,7 @@ async fn pump_user(
                         }
                     }
                     Ok(n) => {
+                        window.acquire(n).await;
                         if control_tx
                             .send(proto::data_packet(stream_id, proto::FLAG_DATA, &buf[..n]))
                             .await
@@ -527,10 +570,19 @@ async fn pump_user(
             event = rx.recv() => {
                 match event {
                     Some(StreamEvent::Data(data)) => {
+                        let n = data.len();
                         if user.write_all(&data).await.is_err() {
                             let _ = control_tx
                                 .send(proto::data_packet(stream_id, proto::FLAG_RST, &[]))
                                 .await;
+                            break;
+                        }
+                        if n > 0
+                            && control_tx
+                                .send(proto::window_packet(stream_id, n as u32))
+                                .await
+                                .is_err()
+                        {
                             break;
                         }
                     }
@@ -538,7 +590,7 @@ async fn pump_user(
                         peer_fin = true;
                         let _ = user.shutdown().await;
                     }
-                    Some(StreamEvent::Rst) | None => break,
+                    None => break,
                 }
             }
         }

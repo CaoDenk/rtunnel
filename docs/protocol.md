@@ -50,6 +50,8 @@ A data frame body:
 - `flags = 0` (`DATA`): payload bytes follow.
 - `flags = 1` (`FIN`): half-close; data must be empty.
 - `flags = 2` (`RST`): abort the stream; data must be empty.
+- `flags = 3` (`WINDOW`): payload is exactly 4 bytes, a `u32` BE byte count.
+  It replenishes the peer's send credit for this stream.
 - Data payload is at most `65536 - 1 - 9 = 65526` bytes. The reference
   implementation reads in 16 KiB chunks.
 - Unknown `kind`, short data headers, and unknown flags are protocol errors.
@@ -122,19 +124,32 @@ connection is dropped immediately.
 - A `DATA` frame for an unknown `stream_id` is ignored. A stream that was
   already closed may still have frames in flight.
 
-## 6. Backpressure and resets
+## 6. Flow control and backpressure
 
-There is no per-stream window in v2. Instead:
+Each direction of a stream has an independent credit window. The initial
+window is **256 KiB (262144 bytes)**; both sides start with that credit.
+
+- Before sending a `DATA` frame of `n` bytes, the sender must have at least
+  `n` bytes of credit for that stream, and then subtracts `n`.
+- After the receiver has written `n` bytes to its local/user socket, it sends
+  `WINDOW(n)`. The sender adds `n` back, capped at the initial window.
+- A sender that has no credit waits. It does not drop or reset the stream, and
+  it does not block other streams.
+- `FIN` and `RST` do not consume credit. `WINDOW` with zero bytes is a no-op.
+- A receiver may batch credit updates, but the reference implementation sends
+  one `WINDOW` per written `DATA` frame.
+- The window cap is per stream and per direction. A slow consumer therefore
+  backpressures only its own stream.
+
+There are still two safety limits:
 
 - Outbound control and data packets share a bounded writer queue (64 packets
   in the reference implementation). A producer waits when it is full, which
   applies TCP backpressure to the user or local socket.
-- Each stream has a bounded inbound queue (32 frames). If a stream cannot keep
-  up, the receiver sends `RST` and removes that stream instead of blocking
-  every other stream on the connection.
-- This keeps one slow consumer from stalling the whole tunnel, at the cost of
-  resetting a stream that exceeds its queue. A future version may add explicit
-  window updates.
+- Each stream has a bounded inbound queue (32 frames). This is a safety cap,
+  not the flow-control mechanism: a peer that ignores the window and fills the
+  queue is reset with `RST`. With a compliant peer the queue should not fill,
+  because the window is smaller than the queue's byte capacity.
 
 ## 7. Lifecycle rules
 
@@ -167,8 +182,11 @@ There is no per-stream window in v2. Instead:
   the local/user socket and a queue of pending writes.
 - On `open`, dial the configured local service with a 10 s timeout, then
   start pumping bytes in both directions.
+- Track a send window per stream direction, starting at 256 KiB. Wait for
+  credit before sending `DATA`; after writing `n` bytes to the socket, send
+  `WINDOW(n)`. Cap the window at 256 KiB.
 - On `FIN`, call `shutdown(SHUT_WR)` on the socket, not `close()`. On `RST`,
-  close immediately.
+  close immediately and cancel any pending credit wait.
 - Set `TCP_NODELAY` on the control socket and on local/user sockets.
 - If the control connection ends, close every stream socket and reconnect.
 
@@ -180,4 +198,4 @@ There is no per-stream window in v2. Instead:
   direct TCP endpoint. Behind a cloud LB, terminate the LB in TCP mode or add
   PROXY protocol support later.
 - no multi-tenant auth: one client certificate per deployment
-- no explicit per-stream flow-control window (bounded queues + `RST` instead)
+- no compression

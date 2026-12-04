@@ -13,6 +13,7 @@ use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
 use crate::config::ClientConfig;
+use crate::flow::SendWindow;
 use crate::proto::{self, ClientMsg, Packet, RelayMsg};
 use crate::tls;
 
@@ -32,6 +33,8 @@ pub struct ClientHandle {
 
 struct StreamEntry {
     tx: mpsc::Sender<StreamEvent>,
+    /// Credit for data this side sends to the peer.
+    window: Arc<SendWindow>,
     /// Filled in right after the stream task is spawned.
     task: Option<JoinHandle<()>>,
 }
@@ -228,10 +231,12 @@ async fn handle_open(
     };
 
     let (event_tx, event_rx) = mpsc::channel::<StreamEvent>(STREAM_QUEUE);
+    let window = Arc::new(SendWindow::new());
     streams.lock().unwrap().insert(
         stream_id,
         StreamEntry {
             tx: event_tx,
+            window: window.clone(),
             task: None,
         },
     );
@@ -243,7 +248,7 @@ async fn handle_open(
 
     let streams_for_task = streams.clone();
     let task = tokio::spawn(async move {
-        let result = run_stream(control_tx, local, stream_id, event_rx).await;
+        let result = run_stream(control_tx, local, window, stream_id, event_rx).await;
         streams_for_task.lock().unwrap().remove(&stream_id);
         if let Err(e) = result {
             warn!("stream '{name}' #{stream_id}: {e:#}");
@@ -267,6 +272,7 @@ async fn handle_open(
 async fn run_stream(
     control_tx: mpsc::Sender<Packet>,
     local: String,
+    window: Arc<SendWindow>,
     stream_id: u64,
     mut rx: mpsc::Receiver<StreamEvent>,
 ) -> Result<()> {
@@ -306,6 +312,7 @@ async fn run_stream(
                         }
                     }
                     Ok(n) => {
+                        window.acquire(n).await;
                         if control_tx
                             .send(proto::data_packet(stream_id, proto::FLAG_DATA, &buf[..n]))
                             .await
@@ -325,18 +332,27 @@ async fn run_stream(
             event = rx.recv() => {
                 match event {
                     Some(StreamEvent::Data(data)) => {
+                        let n = data.len();
                         if local.write_all(&data).await.is_err() {
                             let _ = control_tx
                                 .send(proto::data_packet(stream_id, proto::FLAG_RST, &[]))
                                 .await;
                             return Err(anyhow::anyhow!("local write failed"));
                         }
+                        if n > 0
+                            && control_tx
+                                .send(proto::window_packet(stream_id, n as u32))
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
                     }
                     Some(StreamEvent::Fin) => {
                         peer_fin = true;
                         let _ = local.shutdown().await;
                     }
-                    Some(StreamEvent::Rst) | None => break,
+                    None => break,
                 }
             }
         }
@@ -359,10 +375,43 @@ async fn dispatch_stream(
         return false;
     };
 
+    // RST aborts the stream immediately, including a pending window wait.
+    if flags == proto::FLAG_RST {
+        if !data.is_empty() {
+            warn!("RST with payload on stream {stream_id}");
+            return false;
+        }
+        remove_stream(streams, stream_id);
+        return true;
+    }
+
+    // WINDOW only updates credit; it never reaches the stream task's queue.
+    if flags == proto::FLAG_WINDOW {
+        let Some(bytes) = proto::decode_window(data) else {
+            warn!("bad WINDOW frame on stream {stream_id}");
+            return false;
+        };
+        let window = {
+            let guard = streams.lock().unwrap();
+            guard.get(&stream_id).map(|entry| entry.window.clone())
+        };
+        if let Some(window) = window {
+            window.add(bytes as usize);
+        } else {
+            debug!("window for unknown stream {stream_id}");
+        }
+        return true;
+    }
+
     let event = match flags {
         proto::FLAG_DATA => StreamEvent::Data(data.to_vec()),
-        proto::FLAG_FIN => StreamEvent::Fin,
-        proto::FLAG_RST => StreamEvent::Rst,
+        proto::FLAG_FIN => {
+            if !data.is_empty() {
+                warn!("FIN with payload on stream {stream_id}");
+                return false;
+            }
+            StreamEvent::Fin
+        }
         other => {
             warn!("unknown data flags {other} on stream {stream_id}");
             return false;
@@ -405,7 +454,6 @@ fn remove_stream(streams: &Arc<Mutex<HashMap<u64, StreamEntry>>>, stream_id: u64
 enum StreamEvent {
     Data(Vec<u8>),
     Fin,
-    Rst,
 }
 
 fn now_ms() -> u64 {
