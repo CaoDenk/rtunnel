@@ -1,32 +1,22 @@
-[package]
-name = "rtunnel"
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/cli",
+    "crates/capi-common",
+    "crates/frpc",
+    "crates/frps",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
-description = "A small self-hosted reverse tunnel with CIDR ACLs, designed to be embedded through a C ABI"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/CaoDenk/rtunnel"
-readme = "README.md"
-keywords = ["tunnel", "reverse-proxy", "nat", "acl", "ffi"]
-categories = ["network-programming", "command-line-utilities"]
+authors = ["dengke <1652547656@qq.com>"]
 
-[lib]
-name = "rtunnel"
-path = "src/lib.rs"
-
-[[bin]]
-name = "rtunnel-relay"
-path = "src/bin/relay.rs"
-
-[[bin]]
-name = "rtunnel-client"
-path = "src/bin/client.rs"
-
-[[bin]]
-name = "rtunnel-cert"
-path = "src/bin/cert.rs"
-
-[dependencies]
+[workspace.dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 ipnet = { version = "2", features = ["serde"] }
@@ -40,10 +30,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
-[dev-dependencies]
-ipnet = { version = "2", features = ["serde"] }
 tempfile = "3"
+rtunnel = { path = "crates/core" }
+rtunnel-capi-common = { path = "crates/capi-common" }
 
 [profile.release]
 lto = "thin"

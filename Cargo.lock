@@ -418,7 +418,6 @@ name = "rtunnel"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "clap",
  "ipnet",
  "rcgen",
  "rustls",
@@ -430,7 +429,44 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "tracing",
+]
+
+[[package]]
+name = "rtunnel-capi-common"
+version = "0.1.0"
+
+[[package]]
+name = "rtunnel-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rtunnel",
+ "tokio",
+ "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "rtunnel-frpc"
+version = "0.1.0"
+dependencies = [
+ "rtunnel",
+ "rtunnel-capi-common",
+ "rtunnel-frps",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "rtunnel-frps"
+version = "0.1.0"
+dependencies = [
+ "rtunnel",
+ "rtunnel-capi-common",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

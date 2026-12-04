@@ -20,10 +20,15 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test --all-targets
+        run: cargo test --workspace --all-targets
       - name: Release build
-        run: cargo build --release
-      - name: Smoke test
+        run: cargo build --release --workspace
+      - name: Python ctypes load
+        run: |
+          python3 -c "import ctypes; ctypes.CDLL('$PWD/target/release/libfrpc.so'); ctypes.CDLL('$PWD/target/release/libfrps.so')"
+      - name: CLI smoke test
         run: BIN="$PWD/target/release" ./scripts/smoke.sh
+      - name: C ABI smoke test
+        run: BIN="$PWD/target/release" ./scripts/capi_smoke.sh

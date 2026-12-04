@@ -3,7 +3,7 @@
 A minimal self-hosted reverse tunnel. Rust relay + a tiny JSON-over-TLS
 protocol that is small enough to reimplement in C++ behind a C ABI.
 
-This is **not** an frp replacement. It is the 3k-line subset you actually need
+This is **not** an frp replacement. It is the ~1.5k-line subset you actually need
 when both ends are yours: forward TCP ports from a public relay to a machine
 behind NAT, with per-route source-IP allowlists.
 
@@ -15,14 +15,15 @@ behind NAT, with per-route source-IP allowlists.
 
 ## Status
 
-- relay + client: working, e2e tested (9 tests, real TLS and sockets)
+- relay + client: working, e2e tested (12 tests, real TLS and sockets)
 - ACL: per-route and per-client `allow` / `deny`, deny evaluated first
 - protocol: v1, frozen enough to implement against (`docs/protocol.md`)
-- next: C ABI (`libfrpc` / `libfrps`), then UDP, multiplexing, PROXY protocol
+- C ABI: `libfrpc` / `libfrps` (`cdylib` + `staticlib`), headers + C++/Python demos
+- next: UDP, multiplexing, PROXY protocol
 
 The tunnel logic is written **once**, in Rust. The C ABI is a boundary, not a
 second implementation: the CLI binaries and the shared libraries all use the
-same `src/relay.rs` / `src/client.rs` core.
+same `crates/core/src/relay.rs` / `crates/core/src/client.rs` core.
 
 ## Quickstart
 
@@ -111,19 +112,23 @@ on `[[route]] allow`.
 ## Development
 
 ```bash
-cargo test          # unit + e2e (real TLS, real sockets)
-./scripts/smoke.sh  # real binaries, echo service, full path
+cargo test --workspace  # unit + e2e + C ABI (real TLS, real sockets)
+cargo clippy --workspace --all-targets -- -D warnings
+./scripts/smoke.sh      # real binaries, echo service, full path
+./scripts/capi_smoke.sh # C++ demo against libfrpc, full path
 ```
 
 Layout:
 
 ```
-src/proto.rs     framing + message types (the contract)
-src/tls.rs       mTLS setup
-src/relay.rs     public relay
-src/client.rs    reference client
-src/cert.rs      cert bootstrap
-docs/protocol.md the document a C++ implementation needs
+crates/core/        tunnel core: proto, TLS, relay, client, cert
+crates/cli/         rtunnel-relay / rtunnel-client / rtunnel-cert
+crates/frpc/        libfrpc C ABI
+crates/frps/        libfrps C ABI
+crates/capi-common/ shared C ABI helpers
+include/            public C headers
+examples/           TOML + JSON configs, C++ and Python demos
+docs/protocol.md    the wire contract a C++ implementation needs
 ```
 
 ## Deploy
@@ -158,44 +163,90 @@ ReadOnlyPaths=/etc/rtunnel /usr/local/bin
 WantedBy=multi-user.target
 ```
 
-## Embedding (planned C ABI)
+## Embedding (C ABI)
 
-The intended shape is one core crate plus two thin `cdylib`/`staticlib`
-facades. Both roles take a JSON config string so the ABI does not change when
-fields are added:
+The core is compiled once into two shared/static libraries:
+
+| artifact | role | header |
+|---|---|---|
+| `libfrpc.so` / `libfrpc.a` | client | `include/frpc.h` |
+| `libfrps.so` / `libfrps.a` | relay  | `include/frps.h` |
+
+Both take a JSON config string with the same fields as `examples/client.json`
+and `examples/relay.json`, so the ABI does not change when fields are added.
 
 ```c
-typedef struct rtunnel_ctx rtunnel_ctx;
+#include "frpc.h"
 
-rtunnel_ctx* rtunnel_frpc_new(const char* config_json);   /* client */
-rtunnel_ctx* rtunnel_frps_new(const char* config_json);   /* relay  */
-int          rtunnel_start(rtunnel_ctx*);                 /* non-blocking */
-int          rtunnel_stop(rtunnel_ctx*, int timeout_ms);
-void         rtunnel_free(rtunnel_ctx*);
+FrpcHandle *h = frpc_new(config_json);
+if (!h) {
+    fprintf(stderr, "%s\n", frpc_last_error());
+    return 1;
+}
+if (frpc_start(h) != 0) {
+    fprintf(stderr, "%s\n", frpc_last_error());
+    frpc_free(h);
+    return 1;
+}
 
-/* status / errors, owned by the library until the next call */
-const char*  rtunnel_status_json(rtunnel_ctx*);
-const char*  rtunnel_last_error(void);
+char *status = frpc_status_json(h);
+if (status) {
+    puts(status);
+    frpc_string_free(status);
+}
 
-/* optional: receive log lines from the library's threads */
-typedef void (*rtunnel_log_fn)(int level, const char* line, void* user);
-void         rtunnel_set_log_fn(rtunnel_log_fn fn, void* user);
+frpc_stop(h, 1000);
+frpc_free(h);
 ```
 
-Rules the implementation will follow:
+API (the relay has the same shape with `frps_`):
 
-- opaque handles, no Rust types in the header
-- `catch_unwind` at every entry point; panics never cross the ABI
-- `start` spawns a runtime thread and returns immediately
-- strings returned by the library are freed with `rtunnel_string_free`
-- callbacks may fire from any thread; the caller marshals to its own loop
+| function | meaning |
+|---|---|
+| `frpc_abi_version()` | ABI version, currently `1` |
+| `frpc_new(json)` | parse config, allocate handle; no threads |
+| `frpc_start(h)` | start a background runtime; non-blocking |
+| `frpc_stop(h, ms)` | stop and shut down; `ms <= 0` means no wait |
+| `frpc_free(h)` | stop if needed, then free |
+| `frpc_status_json(h)` | JSON snapshot; release with `frpc_string_free` |
+| `frpc_last_error()` | thread-local error, valid until the next call |
+| `frpc_string_free(s)` | release a string returned by the library |
 
-A C++ caller only needs a ~150-line RAII wrapper over these functions. Python
-can use `ctypes`, Go can use `cgo`, and so on.
+Rules:
+
+- opaque handles; no Rust types in the headers
+- every fallible entry point catches panics
+- `start` is non-blocking; the runtime lives inside the handle
+- `*_last_error` is per-thread; call it on the thread that saw the failure
+- status strings are owned by the caller
+- a handle is safe to use from multiple threads except `*_free`, which must be
+  the last call
+
+Both `.so` files can be loaded in one process. Do not link both `.a` files into
+the same binary: Rust static libraries carry their own runtime and are not
+meant to be merged. Use the shared libraries, or link only the role you need.
+
+Build and try the examples (generate certs first, as in Quickstart):
+
+```bash
+cargo build --release
+
+# C++ RAII wrapper
+g++ -std=c++17 -Iinclude examples/cpp/frpc_demo.cpp \
+    -Ltarget/release -lfrpc -Wl,-rpath,$PWD/target/release -o /tmp/frpc_demo
+/tmp/frpc_demo examples/client.json
+
+# Python ctypes
+python3 examples/python/frpc_demo.py examples/client.json
+```
+
+The libraries use the `tracing` crate but do not install a subscriber. The CLI
+binaries install one; Rust embedders can install their own. A C log callback is
+on the roadmap.
 
 ## Roadmap
 
-1. C ABI: `libfrpc` / `libfrps` (`cdylib` + `staticlib`) and headers
-2. optional multiplexing over the control connection (drop the extra port)
-3. per-route byte counters and a `/status` endpoint
+1. optional multiplexing over the control connection (drop the extra port)
+2. per-route byte counters and a `/status` endpoint
+3. C log callback
 4. UDP

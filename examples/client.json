@@ -1,0 +1,16 @@
+{
+  "relay": "relay.example.com:7000",
+  "data_relay": "relay.example.com:7001",
+  "server_name": "relay.example.com",
+  "cert": "certs/client.crt",
+  "key": "certs/client.key",
+  "ca": "certs/ca.crt",
+  "reconnect_ms": 1000,
+  "heartbeat_ms": 20000,
+  "service": [
+    {
+      "name": "api",
+      "local": "127.0.0.1:8080"
+    }
+  ]
+}

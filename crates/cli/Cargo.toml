@@ -1,0 +1,29 @@
+[package]
+name = "rtunnel-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Command-line binaries for rtunnel"
+
+[[bin]]
+name = "rtunnel-relay"
+path = "src/bin/relay.rs"
+
+[[bin]]
+name = "rtunnel-client"
+path = "src/bin/client.rs"
+
+[[bin]]
+name = "rtunnel-cert"
+path = "src/bin/cert.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+rtunnel.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

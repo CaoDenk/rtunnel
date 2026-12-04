@@ -1,0 +1,16 @@
+{
+  "control_listen": "0.0.0.0:7000",
+  "data_listen": "0.0.0.0:7001",
+  "cert": "certs/relay.crt",
+  "key": "certs/relay.key",
+  "ca": "certs/ca.crt",
+  "data_timeout_ms": 5000,
+  "route": [
+    {
+      "name": "api",
+      "listen": "0.0.0.0:18080",
+      "allow": ["203.0.113.0/24"],
+      "deny": []
+    }
+  ]
+}
