@@ -16,11 +16,12 @@ behind NAT, with per-route source-IP allowlists.
 
 ## Status
 
-- relay + client: working, e2e tested (22 tests, real TLS and sockets)
+- relay + client: working, e2e tested (23 tests, real TLS and sockets)
 - ACL: per-route and per-client `allow` / `deny`, deny evaluated first
+- observability: per-route counters + optional `/status` JSON endpoint
 - protocol: v2, multiplexed streams with per-stream 256 KiB credit windows
 - C ABI: `libfrpc` / `libfrps` (`cdylib` + `staticlib`), headers + C++/Python demos
-- next: UDP, PROXY protocol
+- next: C log callback, PROXY protocol, UDP
 
 > v2 is not wire-compatible with v1: upgrade relay and client together. The
 > old `data_listen` / `data_relay` config keys are no longer used; only
@@ -47,6 +48,9 @@ cargo build --release
 
 # 4. verify
 curl http://relay.example.com:18080/
+
+# 5. optional: counters on the relay host (if status_listen is set)
+curl http://127.0.0.1:9100/status
 ```
 
 `rtunnel-cert` prints every generated path. The CA private key (`ca.key`) is
@@ -76,6 +80,7 @@ all route traffic is authenticated by the same client certificate.
 | key | meaning |
 |---|---|
 | `control_listen` | address clients connect to; carries control + stream data |
+| `status_listen` | optional plain-HTTP `/status` listener; omit to disable |
 | `cert` / `key` | relay certificate and key |
 | `ca` | CA used to verify client certificates |
 | `allow` | optional CIDR list of client source IPs |
@@ -102,6 +107,37 @@ TCP peer address. If you put a cloud load balancer in front, the relay sees the
 LB's address; use TCP passthrough or add PROXY protocol support before relying
 on `[[route]] allow`.
 
+### Status endpoint
+
+When `status_listen` is set, the relay serves a read-only JSON snapshot:
+
+```bash
+curl http://127.0.0.1:9100/status
+```
+
+```json
+{
+  "control_listen": "0.0.0.0:7000",
+  "status_listen": "127.0.0.1:9100",
+  "uptime_secs": 42,
+  "routes": {
+    "api": {
+      "listen": "0.0.0.0:18080",
+      "client_online": true,
+      "active_connections": 1,
+      "total_connections": 7,
+      "bytes_from_users": 1234,
+      "bytes_to_users": 5678
+    }
+  }
+}
+```
+
+Counters are per route: bytes forwarded from public users, bytes written back
+to them, active streams, and total streams started. The endpoint is plain HTTP
+and unauthenticated, so bind it to loopback or protect it with a firewall or
+reverse proxy. Only `GET /status` is served; other paths return `404`.
+
 ## Security model
 
 - mTLS on the control connection, which carries every stream; no plaintext
@@ -116,13 +152,16 @@ on `[[route]] allow`.
 - TLS handshakes and local service connects have 10 s timeouts.
 - The relay never forwards to arbitrary destinations: the client only dials
   the `local` addresses from its own config.
+- The optional `/status` endpoint is unauthenticated plain HTTP; bind it to
+  loopback or put it behind a protected proxy/firewall.
 
 ## Development
 
 ```bash
 cargo test --workspace  # unit + e2e + C ABI (real TLS, real sockets)
 cargo clippy --workspace --all-targets -- -D warnings
-./scripts/smoke.sh      # real binaries, echo service, full path
+cargo build --release
+./scripts/smoke.sh      # real binaries, echo service + /status
 ./scripts/capi_smoke.sh # C++ demo against libfrpc, full path
 ```
 
@@ -220,6 +259,9 @@ API (the relay has the same shape with `frps_`):
 | `frpc_last_error()` | thread-local error, valid until the next call |
 | `frpc_string_free(s)` | release a string returned by the library |
 
+`frps_status_json` also includes `status`, `uptime_secs`, and a `route_stats`
+object with the same per-route counters as `/status`.
+
 Rules:
 
 - opaque handles; no Rust types in the headers
@@ -254,7 +296,6 @@ on the roadmap.
 
 ## Roadmap
 
-1. per-route byte counters and a `/status` endpoint
-2. C log callback
-3. PROXY protocol
-4. UDP
+1. C log callback
+2. PROXY protocol
+3. UDP

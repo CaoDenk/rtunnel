@@ -26,6 +26,8 @@ Only the latest release on `main` is supported while the project is pre-1.0.
   tenant isolation.
 - Unauthenticated handshakes are capped globally (512 concurrent, 5 s queue)
   to bound memory under connection floods.
+- The optional `/status` endpoint is plain HTTP and unauthenticated. Bind
+  `status_listen` to loopback or protect it with a firewall or reverse proxy.
 
 ## Hardening checklist
 
@@ -33,3 +35,4 @@ Only the latest release on `main` is supported while the project is pre-1.0.
 - Run the relay as an unprivileged user with `LimitNOFILE=65536`.
 - Bind route listeners only on the interfaces you need.
 - Prefer explicit `allow` lists over `0.0.0.0/0`.
+- Keep `status_listen` on loopback unless you have protected it separately.

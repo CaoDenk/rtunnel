@@ -159,29 +159,35 @@ pub unsafe extern "C" fn frps_status_json(handle: *const FrpsHandle) -> *mut c_c
             .lock()
             .map_err(|_| "handle mutex poisoned".to_string())?;
 
-        let (running, control, routes) = match guard.as_ref() {
+        let doc = match guard.as_ref() {
             Some(running) => {
+                let snapshot = running.relay.status();
                 let routes: BTreeMap<String, String> = running
                     .relay
                     .routes
                     .iter()
                     .map(|(name, addr)| (name.clone(), addr.to_string()))
                     .collect();
-                (
-                    true,
-                    Some(running.relay.control_addr.to_string()),
-                    Some(routes),
-                )
+                serde_json::json!({
+                    "role": "frps",
+                    "running": true,
+                    "control": snapshot.control_listen,
+                    "status": snapshot.status_listen,
+                    "routes": routes,
+                    "uptime_secs": snapshot.uptime_secs,
+                    "route_stats": snapshot.routes,
+                })
             }
-            None => (false, None, None),
+            None => serde_json::json!({
+                "role": "frps",
+                "running": false,
+                "control": null,
+                "status": null,
+                "routes": null,
+                "uptime_secs": 0,
+                "route_stats": null,
+            }),
         };
-
-        let doc = serde_json::json!({
-            "role": "frps",
-            "running": running,
-            "control": control,
-            "routes": routes,
-        });
         CString::new(doc.to_string())
             .map(CString::into_raw)
             .map_err(|_| "status contained a NUL byte".to_string())

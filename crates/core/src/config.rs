@@ -18,6 +18,9 @@ pub struct RelayConfig {
     /// Where tunnel clients connect. Control messages and multiplexed data
     /// streams share this single mTLS connection.
     pub control_listen: String,
+    /// Optional plain-HTTP listener for the read-only `/status` JSON endpoint.
+    #[serde(default)]
+    pub status_listen: Option<String>,
     pub cert: PathBuf,
     pub key: PathBuf,
     /// CA used to verify client certificates.

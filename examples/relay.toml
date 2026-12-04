@@ -4,6 +4,10 @@
 # connection, so only control_listen needs to be reachable by clients.
 control_listen = "0.0.0.0:7000"
 
+# Optional read-only JSON counters. Bind to loopback or protect it; the
+# endpoint is plain HTTP and unauthenticated.
+status_listen = "127.0.0.1:9100"
+
 cert = "certs/relay.crt"
 key  = "certs/relay.key"
 ca   = "certs/ca.crt"

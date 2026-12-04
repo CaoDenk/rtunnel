@@ -25,6 +25,7 @@ fn route_cfg(name: &str, allow: Option<Vec<IpNet>>, deny: Option<Vec<IpNet>>) ->
 fn relay_cfg_with_routes(certs: &Certs, routes: Vec<RouteConfig>) -> RelayConfig {
     RelayConfig {
         control_listen: "127.0.0.1:0".into(),
+        status_listen: None,
         cert: certs.relay_cert.clone(),
         key: certs.relay_key.clone(),
         ca: certs.ca.clone(),
@@ -154,6 +155,49 @@ async fn blackhole_server() -> SocketAddr {
         }
     });
     addr
+}
+
+async fn http_get(addr: SocketAddr, path: &str) -> Vec<u8> {
+    let mut sock = timeout(Duration::from_secs(5), TcpStream::connect(addr))
+        .await
+        .expect("status connect timeout")
+        .expect("status connect");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    sock.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(5), sock.read_to_end(&mut response))
+        .await
+        .expect("status read timeout")
+        .expect("status read");
+    response
+}
+
+async fn get_status(addr: SocketAddr) -> serde_json::Value {
+    let response = http_get(addr, "/status").await;
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("status headers")
+        + 4;
+    serde_json::from_slice(&response[split..]).expect("status json")
+}
+
+async fn wait_status<F>(addr: SocketAddr, mut pred: F) -> serde_json::Value
+where
+    F: FnMut(&serde_json::Value) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let doc = get_status(addr).await;
+        if pred(&doc) {
+            return doc;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "status condition not met: {doc}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -293,6 +337,80 @@ async fn flow_control_large_transfer() {
     }
     assert_eq!(got, payload);
     drop(writer.await.unwrap());
+
+    client.abort();
+    relay.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_endpoint_reports_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = make_certs(dir.path());
+    let echo = echo_server().await;
+
+    let mut cfg = relay_cfg(&certs, None, None);
+    cfg.status_listen = Some("127.0.0.1:0".into());
+    let relay = rtunnel::relay::spawn(cfg).await.unwrap();
+    let route = *relay.routes.get("api").unwrap();
+    let status_addr = relay.status_addr.expect("status listener");
+    let client = rtunnel::client::spawn(client_cfg(&certs, &relay, echo)).unwrap();
+    assert!(
+        relay.wait_client("api", Duration::from_secs(5)).await,
+        "client never registered"
+    );
+
+    let mut sock = TcpStream::connect(route).await.unwrap();
+    let payload = b"status-payload";
+    sock.write_all(payload).await.unwrap();
+    let mut buf = vec![0u8; payload.len()];
+    timeout(Duration::from_secs(5), sock.read_exact(&mut buf))
+        .await
+        .expect("read timeout")
+        .expect("read error");
+    assert_eq!(&buf, payload);
+
+    let payload_len = payload.len() as u64;
+    let doc = wait_status(status_addr, |doc| {
+        let route = &doc["routes"]["api"];
+        route["active_connections"].as_u64() == Some(1)
+            && route["bytes_from_users"].as_u64().unwrap_or(0) >= payload_len
+            && route["bytes_to_users"].as_u64().unwrap_or(0) >= payload_len
+    })
+    .await;
+
+    assert_eq!(
+        doc["control_listen"].as_str().unwrap(),
+        relay.control_addr.to_string()
+    );
+    assert_eq!(
+        doc["status_listen"].as_str().unwrap(),
+        status_addr.to_string()
+    );
+    assert_eq!(
+        doc["routes"]["api"]["listen"].as_str().unwrap(),
+        route.to_string()
+    );
+    assert_eq!(doc["routes"]["api"]["client_online"].as_bool(), Some(true));
+    assert!(
+        doc["routes"]["api"]["total_connections"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // The active counter must drop once the user socket is closed.
+    drop(sock);
+    wait_status(status_addr, |doc| {
+        doc["routes"]["api"]["active_connections"].as_u64() == Some(0)
+    })
+    .await;
+
+    let response = http_get(status_addr, "/nope").await;
+    assert!(
+        response.starts_with(b"HTTP/1.1 404"),
+        "unexpected response: {}",
+        String::from_utf8_lossy(&response)
+    );
 
     client.abort();
     relay.abort();

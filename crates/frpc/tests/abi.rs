@@ -72,6 +72,7 @@ fn c_abi_end_to_end() {
 
         let relay_json = serde_json::json!({
             "control_listen": "127.0.0.1:0",
+            "status_listen": "127.0.0.1:0",
             "cert": certs.relay_cert.clone(),
             "key": certs.relay_key.clone(),
             "ca": certs.ca.clone(),
@@ -102,6 +103,12 @@ fn c_abi_end_to_end() {
             serde_json::from_str(CStr::from_ptr(status_ptr).to_str().unwrap())
                 .expect("status json");
         frps::frps_string_free(status_ptr);
+
+        assert!(status["status"].as_str().is_some(), "missing status addr");
+        assert_eq!(
+            status["route_stats"]["api"]["client_online"].as_bool(),
+            Some(false)
+        );
 
         let control = status["control"]
             .as_str()
@@ -157,6 +164,33 @@ fn c_abi_end_to_end() {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(ok, "tunnel did not come up");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let stats = loop {
+            let status_ptr = frps::frps_status_json(frps);
+            assert!(
+                !status_ptr.is_null(),
+                "frps_status_json: {}",
+                last_error(frps::frps_last_error())
+            );
+            let status: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(status_ptr).to_str().unwrap())
+                    .expect("status json");
+            frps::frps_string_free(status_ptr);
+            let stats = status["route_stats"]["api"].clone();
+            let from = stats["bytes_from_users"].as_u64().unwrap_or(0);
+            let to = stats["bytes_to_users"].as_u64().unwrap_or(0);
+            if from >= 3 && to >= 3 {
+                break stats;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "route counters did not update: {stats}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(stats["client_online"].as_bool(), Some(true));
+        assert!(stats["total_connections"].as_u64().unwrap_or(0) >= 1);
 
         assert_eq!(frpc::frpc_stop(frpc, 1000), 0);
         assert_eq!(frps::frps_stop(frps, 1000), 0);

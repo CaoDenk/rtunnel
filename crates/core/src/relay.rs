@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ipnet::IpNet;
@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
@@ -35,25 +35,98 @@ const STREAM_QUEUE: usize = 32;
 /// Read size for user sockets. Frames are capped at 64 KiB by the protocol.
 const DATA_CHUNK: usize = 16 * 1024;
 
+/// Status endpoint request cap and timeout. The endpoint is intentionally tiny.
+const STATUS_REQUEST_MAX: usize = 8 * 1024;
+const STATUS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// JSON snapshot returned by the relay's `/status` endpoint.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RelayStatus {
+    pub control_listen: String,
+    pub status_listen: Option<String>,
+    pub uptime_secs: u64,
+    pub routes: BTreeMap<String, RouteStatus>,
+}
+
+/// Per-route counters and state in a [`RelayStatus`] snapshot.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RouteStatus {
+    pub listen: String,
+    pub client_online: bool,
+    pub active_connections: u64,
+    pub total_connections: u64,
+    pub bytes_from_users: u64,
+    pub bytes_to_users: u64,
+}
+
 pub struct RelayHandle {
     pub control_addr: SocketAddr,
     pub routes: HashMap<String, SocketAddr>,
-    route_state: HashMap<String, Arc<Route>>,
+    /// Bound address of the optional `/status` listener.
+    pub status_addr: Option<SocketAddr>,
+    shared: Arc<StatusShared>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl RelayHandle {
     /// Wait until a client has claimed `name`. Useful for readiness probes.
     pub async fn wait_client(&self, name: &str, dur: Duration) -> bool {
-        match self.route_state.get(name) {
+        match self.shared.routes.get(name) {
             Some(route) => route.wait_online(dur).await,
             None => false,
         }
     }
 
+    /// Current counters and connection state, also served at `/status`.
+    pub fn status(&self) -> RelayStatus {
+        self.shared.snapshot()
+    }
+
     pub fn abort(&self) {
         for task in &self.tasks {
             task.abort();
+        }
+    }
+}
+
+struct StatusShared {
+    control_addr: SocketAddr,
+    status_addr: Option<SocketAddr>,
+    started_at: Instant,
+    routes: HashMap<String, Arc<Route>>,
+    routes_addr: HashMap<String, SocketAddr>,
+}
+
+impl StatusShared {
+    fn snapshot(&self) -> RelayStatus {
+        let routes = self
+            .routes
+            .iter()
+            .map(|(name, route)| {
+                let listen = self
+                    .routes_addr
+                    .get(name)
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                let stats = &route.stats;
+                (
+                    name.clone(),
+                    RouteStatus {
+                        listen,
+                        client_online: route.online.load(Ordering::Relaxed),
+                        active_connections: stats.active.load(Ordering::Relaxed),
+                        total_connections: stats.total.load(Ordering::Relaxed),
+                        bytes_from_users: stats.bytes_from_users.load(Ordering::Relaxed),
+                        bytes_to_users: stats.bytes_to_users.load(Ordering::Relaxed),
+                    },
+                )
+            })
+            .collect();
+        RelayStatus {
+            control_listen: self.control_addr.to_string(),
+            status_listen: self.status_addr.map(|addr| addr.to_string()),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            routes,
         }
     }
 }
@@ -74,6 +147,24 @@ struct Route {
     next_control: AtomicU64,
     online: AtomicBool,
     notify: Notify,
+    stats: Arc<RouteStats>,
+}
+
+#[derive(Default)]
+struct RouteStats {
+    active: AtomicU64,
+    total: AtomicU64,
+    bytes_from_users: AtomicU64,
+    bytes_to_users: AtomicU64,
+}
+
+/// Decrements the active stream count even when the pump task is aborted.
+struct ActiveGuard(Arc<RouteStats>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Route {
@@ -109,12 +200,24 @@ enum StreamEvent {
 }
 
 pub async fn spawn(cfg: RelayConfig) -> Result<RelayHandle> {
+    let started_at = Instant::now();
     let acceptor = TlsAcceptor::from(tls::server_config(&cfg.cert, &cfg.key, &cfg.ca)?);
 
     let control_listener = TcpListener::bind(&cfg.control_listen)
         .await
         .with_context(|| format!("bind control {}", cfg.control_listen))?;
     let control_addr = control_listener.local_addr()?;
+
+    let (status_listener, status_addr) = match cfg.status_listen.as_deref() {
+        Some(addr) => {
+            let listener = TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("bind status {addr}"))?;
+            let local = listener.local_addr()?;
+            (Some(listener), Some(local))
+        }
+        None => (None, None),
+    };
 
     let mut route_state = HashMap::new();
     let mut routes = HashMap::new();
@@ -138,11 +241,20 @@ pub async fn spawn(cfg: RelayConfig) -> Result<RelayHandle> {
             next_control: AtomicU64::new(1),
             online: AtomicBool::new(false),
             notify: Notify::new(),
+            stats: Arc::new(RouteStats::default()),
         });
         route_state.insert(name.clone(), route.clone());
         routes.insert(name.clone(), addr);
         route_listeners.push((route, listener));
     }
+
+    let shared = Arc::new(StatusShared {
+        control_addr,
+        status_addr,
+        started_at,
+        routes: route_state.clone(),
+        routes_addr: routes.clone(),
+    });
 
     let state = Arc::new(State {
         routes: route_state.clone(),
@@ -205,12 +317,96 @@ pub async fn spawn(cfg: RelayConfig) -> Result<RelayHandle> {
         }));
     }
 
+    if let Some(listener) = status_listener {
+        let shared = shared.clone();
+        tasks.push(tokio::spawn(async move {
+            serve_status(listener, shared).await;
+        }));
+    }
+
     Ok(RelayHandle {
         control_addr,
         routes,
-        route_state,
+        status_addr,
+        shared,
         tasks,
     })
+}
+
+async fn serve_status(listener: TcpListener, shared: Arc<StatusShared>) {
+    loop {
+        match listener.accept().await {
+            Ok((sock, peer)) => {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_status(sock, shared).await {
+                        debug!("status {peer}: {e:#}");
+                    }
+                });
+            }
+            Err(e) => {
+                warn!("status accept: {e}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+async fn handle_status(mut sock: TcpStream, shared: Arc<StatusShared>) -> Result<()> {
+    sock.set_nodelay(true).ok();
+
+    let deadline = tokio::time::Instant::now() + STATUS_REQUEST_TIMEOUT;
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+        if buf.len() >= STATUS_REQUEST_MAX {
+            return Ok(());
+        }
+        let n = timeout_at(deadline, sock.read(&mut chunk))
+            .await
+            .context("status request timeout")??;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let request = String::from_utf8_lossy(&buf);
+    let mut parts = request.lines().next().unwrap_or("").split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    let (status, content_type, body) = if method == "GET" && path == "/status" {
+        match serde_json::to_vec(&shared.snapshot()) {
+            Ok(body) => ("200 OK", "application/json", body),
+            Err(e) => {
+                warn!("serialize status: {e}");
+                (
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    b"internal error\n".to_vec(),
+                )
+            }
+        }
+    } else {
+        (
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"not found\n".to_vec(),
+        )
+    };
+
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    sock.write_all(head.as_bytes()).await?;
+    sock.write_all(&body).await?;
+    let _ = sock.shutdown().await;
+    Ok(())
 }
 
 async fn handle_control(
@@ -503,8 +699,8 @@ async fn handle_inbound(
         control.streams.clone(),
         control.tx.clone(),
         window,
+        route,
         stream_id,
-        route.name.clone(),
         inbound,
         rx,
     ));
@@ -525,11 +721,15 @@ async fn pump_user(
     streams: Arc<Mutex<HashMap<u64, StreamEntry>>>,
     control_tx: mpsc::Sender<Packet>,
     window: Arc<SendWindow>,
+    route: Arc<Route>,
     stream_id: u64,
-    name: String,
     mut user: TcpStream,
     mut rx: mpsc::Receiver<StreamEvent>,
 ) {
+    route.stats.total.fetch_add(1, Ordering::Relaxed);
+    route.stats.active.fetch_add(1, Ordering::Relaxed);
+    let _active = ActiveGuard(route.stats.clone());
+
     let mut buf = vec![0u8; DATA_CHUNK];
     let mut user_eof = false;
     let mut peer_fin = false;
@@ -557,9 +757,13 @@ async fn pump_user(
                         {
                             break;
                         }
+                        route
+                            .stats
+                            .bytes_from_users
+                            .fetch_add(n as u64, Ordering::Relaxed);
                     }
                     Err(e) => {
-                        debug!("'{name}' #{stream_id} user read: {e}");
+                        debug!("'{}' #{} user read: {e}", route.name, stream_id);
                         let _ = control_tx
                             .send(proto::data_packet(stream_id, proto::FLAG_RST, &[]))
                             .await;
@@ -577,6 +781,10 @@ async fn pump_user(
                                 .await;
                             break;
                         }
+                        route
+                            .stats
+                            .bytes_to_users
+                            .fetch_add(n as u64, Ordering::Relaxed);
                         if n > 0
                             && control_tx
                                 .send(proto::window_packet(stream_id, n as u32))

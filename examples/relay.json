@@ -1,5 +1,6 @@
 {
   "control_listen": "0.0.0.0:7000",
+  "status_listen": "127.0.0.1:9100",
   "cert": "certs/relay.crt",
   "key": "certs/relay.key",
   "ca": "certs/ca.crt",
